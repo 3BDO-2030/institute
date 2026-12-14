@@ -1,0 +1,887 @@
+/* ============================================================
+   نظام المعهد — نسخة الأوفلاين (PWA)
+   الواجهة بتشتغل من على GitHub Pages، والبيانات من نفس سكريبت
+   جوجل القديم عن طريق باب الـAPI (Api.gs). مفيش أي سيرفر جديد
+   ومفيش أي داتا على أي مكان غير جهاز المستخدم.
+   ============================================================ */
+(function () {
+  'use strict';
+
+  /* ===== 1. إعدادات ===== */
+  var API_BASE = 'https://script.google.com/macros/s/AKfycbxa8OOA-Dz3U6feXwz5yqQuM6C-8TGjPtBpI0AokM-eNZDP2LzNWPXo-_1l2DrzxnLD/exec';
+  var SESSION_MS = 6 * 60 * 60 * 1000;   /* نفس مدة جلسة السكريبت */
+  var DB_NAME = 'mahad-offline';
+
+  /* ===== 2. أدوات صغيرة ===== */
+  function $(s, r) { return (r || document).querySelector(s); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function uid() { return 'op' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10); }
+
+  /* ===== خصوصية وملكية البيانات =====
+     كل حاجة بتتحفظ على الجهاز بتتخزن تحت اسم صاحب الحساب، والرقم القومي
+     بيتخزن مقنّع، والإيصالات والمدفوعات مش بتتحفظ خالص. */
+  function ck(k) { return 'u:' + (S.owner || '-') + ':' + k; }
+  function maskNid(n) {
+    var d = String(n == null ? '' : n).replace(/[^0-9]/g, '');
+    if (!d) return '';
+    if (d.length < 8) return '••••';
+    return d.slice(0, 3) + '•••••••' + d.slice(-4);
+  }
+  function sanitizeRow(r) {
+    return {
+      code: r.code || '', name: r.name || '', nid: maskNid(r.nid), phone: r.phone || '',
+      gov: r.gov || '', group: r.group || '', verify: r.verify || '',
+      notes: r.notes || '', type: r.type || '', pay: r.pay || ''
+    };
+  }
+  function sanitizeFile(f) {
+    if (!f) return null;
+    return {
+      student: sanitizeRow(f.student || {}),
+      docs: (f.docs || []).map(function (d) { return { code: d.code, name: d.name, status: d.status }; }),
+      missing: f.missing || []
+    };
+  }
+  function fingerprint(r) {
+    return [r.name, r.phone, r.gov, r.group, r.notes, r.type]
+      .map(function (x) { return String(x == null ? '' : x).replace(/\s+/g, ' ').trim(); }).join('|');
+  }
+  function wipeUser(owner, keepOutbox) {
+    if (!owner) return Promise.resolve();
+    return db().then(function (d) {
+      return new Promise(function (res) {
+        var t = d.transaction('kv', 'readwrite'), st = t.objectStore('kv');
+        var q = st.getAllKeys();
+        q.onsuccess = function () {
+          (q.result || []).forEach(function (k) {
+            if (String(k).indexOf('u:' + owner + ':') !== 0) return;
+            if (keepOutbox && k === 'u:' + owner + ':outbox') return;
+            st.delete(k);
+          });
+        };
+        t.oncomplete = function () { res(true); };
+        t.onerror = function () { res(false); };
+      });
+    });
+  }
+  function fmt(ts) {
+    if (!ts) return '—';
+    try {
+      return new Date(ts).toLocaleString('ar-EG', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch (e) { return new Date(ts).toLocaleString(); }
+  }
+  function since(ts) {
+    if (!ts) return 'لسه ما حصلش تحديث';
+    var m = Math.round((Date.now() - ts) / 60000);
+    if (m < 1) return 'دلوقتي';
+    if (m < 60) return 'من ' + m + ' دقيقة';
+    var h = Math.round(m / 60);
+    if (h < 24) return 'من ' + h + ' ساعة';
+    return 'من ' + Math.round(h / 24) + ' يوم';
+  }
+  /* سنة دراسية زي 2026-2027 لازم تتعرض من الشمال لليمين جوه النص العربي */
+  function fixYears(s) {
+    return String(s == null ? '' : s).replace(/(\d{4})\s*-\s*(\d{4})/g, '<span dir="ltr">$1-$2</span>');
+  }
+  var toastT = null;
+  /* تطبيع عربي للبحث: همزات وألف مقصورة وتاء مربوطة وتشكيل */
+  function normAr(s) {
+    return String(s == null ? '' : s)
+      .replace(/[\u064B-\u0652\u0640]/g, '')
+      .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+  function toast(msg, bad) {
+    var el = $('#toast');
+    el.textContent = msg;
+    el.className = 'toast' + (bad ? ' bad' : '');
+    el.hidden = false;
+    clearTimeout(toastT);
+    toastT = setTimeout(function () { el.hidden = true; }, 3800);
+  }
+
+  /* ===== 3. التخزين على الجهاز (IndexedDB) ===== */
+  var _db = null;
+  function db() {
+    if (_db) return Promise.resolve(_db);
+    return new Promise(function (res, rej) {
+      var q = indexedDB.open(DB_NAME, 1);
+      q.onupgradeneeded = function () {
+        var d = q.result;
+        if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv', { keyPath: 'k' });
+      };
+      q.onsuccess = function () { _db = q.result; res(_db); };
+      q.onerror = function () { rej(q.error); };
+    });
+  }
+  function kvGet(k) {
+    return db().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction('kv', 'readonly').objectStore('kv').get(k);
+        t.onsuccess = function () { res(t.result || null); };
+        t.onerror = function () { rej(t.error); };
+      });
+    });
+  }
+  function kvPut(k, v) {
+    return db().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction('kv', 'readwrite').objectStore('kv').put({ k: k, v: v });
+        t.onsuccess = function () { res(true); };
+        t.onerror = function () { rej(t.error); };
+      });
+    });
+  }
+  function kvDel(k) {
+    return db().then(function (d) {
+      return new Promise(function (res) {
+        var t = d.transaction('kv', 'readwrite').objectStore('kv').delete(k);
+        t.onsuccess = function () { res(true); };
+        t.onerror = function () { res(false); };
+      });
+    });
+  }
+  function kvClear() {
+    return db().then(function (d) {
+      return new Promise(function (res) {
+        var t = d.transaction('kv', 'readwrite').objectStore('kv').clear();
+        t.onsuccess = function () { res(true); };
+        t.onerror = function () { res(false); };
+      });
+    });
+  }
+
+  /* ===== 4. الاتصال بالسكريبت =====
+     script.google.com مش بيرجّع Access-Control-Allow-Origin، فالمتصفح
+     مش بيقدر يقرا رد fetch عادي. الحل:
+     - القراءة: <script src> (JSONP) — المتصفح بيسمح بيه دايمًا.
+     - الكتابة: POST مش مقروء (no-cors) وبعدين بنسأل عن النتيجة بـopId. */
+  function jsonp(params, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var name = 'cb' + Math.random().toString(36).slice(2);
+      var url = API_BASE + '?p=api&fn=' + encodeURIComponent(params.fn) + '&cb=' + name;
+      if (params.token) url += '&token=' + encodeURIComponent(params.token);
+      if (params.args && params.args.length) url += '&args=' + encodeURIComponent(JSON.stringify(params.args));
+      if (params.opId) url += '&opId=' + encodeURIComponent(params.opId);
+      var s = document.createElement('script');
+      var done = false;
+      var t = setTimeout(function () { S.netFail = true; finish(new Error('انتهت مدة الاتصال بالسيرفر')); }, timeoutMs || 20000);
+      function finish(err, data) {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        try { delete window[name]; } catch (e) { window[name] = undefined; }
+        if (s.parentNode) s.parentNode.removeChild(s);
+        if (err) reject(err); else resolve(data);
+      }
+      window[name] = function (data) { finish(null, data); };
+      s.onerror = function () { S.netFail = true; finish(new Error('مفيش اتصال بالسيرفر')); };
+      s.src = url;
+      document.head.appendChild(s);
+    });
+  }
+
+  function postCall(fn, token, args) {
+    var opId = uid();
+    var body = JSON.stringify({ fn: fn, token: token || '', args: args || [], opId: opId });
+    return fetch(API_BASE + '?p=api', {
+      method: 'POST',
+      mode: 'no-cors',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: body
+    }).then(function () {
+      var deadline = Date.now() + 50000;
+      var wait = 700;
+      function poll() {
+        if (Date.now() > deadline) throw new Error('العملية اتبعتت بس لسه ما اتأكدتش');
+        return sleep(wait).then(function () {
+          wait = Math.min(wait + 300, 2200);
+          return jsonp({ fn: 'opResult', opId: opId }, 20000).catch(function () { return null; });
+        }).then(function (r) {
+          if (r && r.state === 'done') return r;
+          return poll();
+        });
+      }
+      return poll();
+    });
+  }
+
+  function unwrap(r) {
+    if (!r || typeof r !== 'object') throw new Error('رد غير مفهوم من السيرفر');
+    if (!r.ok) {
+      var e = new Error(r.error || 'حصل خطأ');
+      e.session = /الجلسة/.test(String(r.error || ''));
+      throw e;
+    }
+    return r.result;
+  }
+  function apiRead(fn, args) {
+    return jsonp({ fn: fn, token: S.session ? S.session.token : '', args: args || [] }).then(function (r) {
+      S.netFail = false;
+      return unwrap(r);
+    });
+  }
+
+  /* أوفلاين = مفيش نت من الجهاز، أو آخر محاولة اتصال فشلت */
+  function isOff() { return !navigator.onLine || !!S.netFail; }
+  function apiWrite(fn, args, token) {
+    return postCall(fn, token === undefined ? (S.session ? S.session.token : '') : token, args || []).then(unwrap);
+  }
+
+  /* ===== 5. الحالة ===== */
+  var S = {
+    session: null, verifier: null, cohorts: [], lastSync: 0,
+    offline: !navigator.onLine, syncErr: '', busy: false, netFail: false,
+    pending: null, view: null,
+    owner: '', lastOwner: '', outbox: [], flushing: false
+  };
+
+  /* ===== 6. الدخول ===== */
+  function b64(buf) {
+    var b = new Uint8Array(buf), s = '';
+    for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s);
+  }
+  function unb64(s) {
+    var bin = atob(s), b = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+    return b;
+  }
+  function derive(pass, saltB64) {
+    var enc = new TextEncoder();
+    return crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']).then(function (k) {
+      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(saltB64), iterations: 150000, hash: 'SHA-256' }, k, 256);
+    }).then(b64);
+  }
+  function makeVerifier(user, pass) {
+    var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+    return derive(pass, salt).then(function (hash) {
+      return { user: user, salt: salt, hash: hash, at: Date.now() };
+    });
+  }
+  function checkVerifier(user, pass) {
+    var v = S.verifier;
+    if (!v || v.user !== user) return Promise.resolve(false);
+    return derive(pass, v.salt).then(function (h) { return h === v.hash; });
+  }
+
+  function saveSession(r) {
+    S.session = {
+      token: r.token, owner: S.owner, user: S.owner, name: r.name || '', role: r.role || '',
+      areas: r.areas || [], pa: !!r.pa, ro: !!r.ro, exp: Date.now() + SESSION_MS
+    };
+    return kvPut('session', S.session).then(function () { return kvPut('lastOwner', S.owner); });
+  }
+
+  /* تبديل الحساب: بنمسح بيانات الحساب القديم من الجهاز (ومابنمسحش طابور
+     تعديلاته، عشان مايتلغيش، لكن مش هيتشاف ولا هيتبعت من حساب تاني) */
+  function switchOwner(user) {
+    var u = String(user || '').trim();
+    var prev = S.owner;
+    S.owner = u;
+    if (prev && prev !== u) {
+      return wipeUser(prev, true).then(function () { S.outbox = []; S.cohorts = []; S.lastSync = 0; });
+    }
+    return Promise.resolve();
+  }
+
+  function loginOnline(user, pass) {
+    return switchOwner(user).then(function () {
+      return apiWrite('login', [user, pass], '');
+    }).then(function (r) {
+      if (r && r.token) {
+        return makeVerifier(user, pass).then(function (v) {
+          S.verifier = v;
+          return kvPut('verifier', v);
+        }).then(function () { return saveSession(r); }).then(function () { return loadOutbox(); }).then(function () { return { token: true }; });
+      }
+      if (r && r.request) {
+        S.pending = { id: r.request, email: r.email || '', state: r.state || 'pending', user: user };
+        return { otp: true };
+      }
+      throw new Error((r && r.error) || 'تعذر الدخول');
+    });
+  }
+
+  function loginOffline(user, pass) {
+    return switchOwner(user).then(function () { return checkVerifier(user, pass); }).then(function (ok) {
+      if (!ok) throw new Error('كلمة السر غلط — أوفلاين بنتحقق من آخر دخول على الجهاز');
+      S.session = S.session || {};
+      return true;
+    });
+  }
+
+  /* الخروج: بيمسح بيانات الحساب من الجهاز. لو فيه تعديلات لسه ما اتزامنت،
+     المستخدم لازم يختار: يزامنها، أو يحتفظ بيها على الجهاز، أو يمسحها. */
+  function logout(opts) {
+    opts = opts || {};
+    var me = S.owner;
+    var waiting = myItems().filter(function (it) { return it.state === 'pending' || it.state === 'conflict'; });
+    if (waiting.length && !opts.mode) {
+      showModal('عندك ' + waiting.length + ' تعديل لسه ما اتزامن',
+        '<p class="muted">لو خرجت دلوقتي، التعديلات دي مش هتتبعت للسيرفر.</p>',
+        [
+          { label: 'زامن دلوقتي', primary: true, run: function () { if (isOff()) { toast('محتاج نت للمزامنة', true); } else { flushOutbox().then(function () { if (!pendingCount()) logout({ mode: 'keep' }); }); } } },
+          { label: 'احتفظ بيها على الجهاز', run: function () { logout({ mode: 'keep' }); } },
+          { label: 'امسحها واخرج', run: function () { logout({ mode: 'discard' }); } }
+        ]);
+      return Promise.resolve();
+    }
+    var p = S.session ? apiWrite('logout', []).catch(function () { }) : Promise.resolve();
+    return p.then(function () { return wipeUser(me, opts.mode === 'keep'); }).then(function () {
+      return kvDel('session');
+    }).then(function () { return kvDel('verifier'); }).then(function () {
+      S.session = null; S.verifier = null; S.cohorts = []; S.lastSync = 0; S.outbox = [];
+      S.lastOwner = me;
+      go('#/login');
+      toast(opts.mode === 'keep' ? 'خرجت — تعديلاتك محفوظة على الجهاز' : 'تم الخروج ومسح البيانات المحفوظة');
+    });
+  }
+
+  /* ===== 7. المزامنة ===== */
+  function syncAll() {
+    if (!S.session || !S.session.token) return Promise.resolve();
+    S.busy = true; S.syncErr = '';
+    render();
+    return apiRead('getCohorts').then(function (cohorts) {
+      S.cohorts = cohorts || [];
+      return kvPut(ck('cohorts'), { data: S.cohorts, at: Date.now() });
+    }).then(function () {
+      return Promise.all(S.cohorts.map(function (c) {
+        return apiRead('getStudents', [c.key]).then(function (st) {
+          var safe = { label: st.label, count: st.count, verified: st.verified,
+            groups: st.groups || [], govs: st.govs || [],
+            rows: (st.rows || []).map(sanitizeRow) };
+          return kvPut(ck('students:' + c.key), { data: safe, at: Date.now() });
+        }).then(function () {
+          return apiRead('getDocsScreen', [c.key]).then(function (d) {
+            var safeDocs = { label: d.label, students: d.students, docs: d.docs, total: d.total,
+              delivered: d.delivered, pct: d.pct, perDoc: d.perDoc, missing: d.missing };
+            return kvPut(ck('docs:' + c.key), { data: safeDocs, at: Date.now() });
+          }).catch(function () { });
+        }).catch(function (e) { S.syncErr = e.message || 'تعذر تحديث ' + c.label; });
+      }));
+    }).then(function () {
+      S.lastSync = Date.now();
+      return kvPut(ck('lastSync'), { data: S.lastSync, at: S.lastSync });
+    }).catch(function (e) {
+      S.syncErr = e.message || 'تعذر التحديث';
+      if (e.session) S.session = null;
+    }).then(function () {
+      S.busy = false;
+      render();
+    });
+  }
+
+  function loadLocal() {
+    return Promise.all([
+      kvGet('session'), kvGet('verifier'), kvGet('lastOwner')
+    ]).then(function (r) {
+      S.session = r[0] ? r[0].v : null;
+      S.verifier = r[1] ? r[1].v : null;
+      S.lastOwner = r[2] ? (r[2].v || '') : '';
+      S.owner = (S.session && S.session.owner) || S.lastOwner || '';
+      return Promise.all([kvGet(ck('cohorts')), kvGet(ck('lastSync')), kvGet(ck('outbox'))]).then(function (x) {
+        S.cohorts = x[0] ? (x[0].v.data || []) : [];
+        S.lastSync = x[1] ? (x[1].v.data || 0) : 0;
+        S.outbox = x[2] ? (x[2].v || []) : [];
+      });
+    });
+  }
+
+  function getStudents(cohortKey) {
+    return kvGet(ck('students:' + cohortKey)).then(function (r) { return r ? r.v.data : null; });
+  }
+  function getDocs(cohortKey) {
+    return kvGet(ck('docs:' + cohortKey)).then(function (r) { return r ? r.v.data : null; });
+  }
+  function getFile(cohortKey, code) {
+    return kvGet(ck('file:' + cohortKey + '|' + code)).then(function (r) { return r ? r.v : null; });
+  }
+  function loadFile(cohortKey, code) {
+    return getFile(cohortKey, code).then(function (cached) {
+      if (isOff() || !S.session) return cached ? cached.data : null;
+      return apiRead('getStudentFile', [cohortKey, code]).then(function (f) {
+        var safe = sanitizeFile(f);
+        return kvPut(ck('file:' + cohortKey + '|' + code), { data: safe, at: Date.now() })
+          .then(function () { return f; });
+      }).catch(function () { return cached ? cached.data : null; });
+    });
+  }
+
+  /* ===== 7b. طابور التعديلات (كتابة أوفلاين) ===== */
+  function loadOutbox() {
+    return kvGet(ck('outbox')).then(function (r) { S.outbox = r ? (r.v || []) : []; return S.outbox; });
+  }
+  function saveOutbox() { return kvPut(ck('outbox'), S.outbox); }
+  function myItems() { return (S.outbox || []).filter(function (it) { return it.owner === S.owner; }); }
+  function pendingCount() { return myItems().filter(function (it) { return it.state === 'pending'; }).length; }
+  function conflictItems() { return myItems().filter(function (it) { return it.state === 'conflict'; }); }
+  function blockedItems() { return myItems().filter(function (it) { return it.state === 'blocked'; }); }
+
+  function queueEdit(cohort, code, base, data, label) {
+    S.outbox.push({
+      opId: uid(), owner: S.owner, kind: 'update', cohort: cohort, code: code,
+      base: base, data: data, label: label, at: Date.now(), state: 'pending', msg: ''
+    });
+    return saveOutbox().then(function () {
+      if (!isOff() && S.session) return flushOutbox();
+    });
+  }
+
+  function flushOutbox() {
+    if (S.flushing || !S.session || isOff()) return Promise.resolve();
+    S.flushing = true;
+    var chain = Promise.resolve();
+    myItems().filter(function (it) { return it.state === 'pending'; }).forEach(function (it) {
+      chain = chain.then(function () { return flushOne(it); });
+    });
+    return chain.then(function () { S.flushing = false; return saveOutbox(); })
+      .then(function () { if (!isOff()) return syncAll(); })
+      .catch(function () { S.flushing = false; });
+  }
+
+  function flushOne(it) {
+    if (it.kind !== 'update') return Promise.resolve();
+    return apiRead('getStudentFile', [it.cohort, it.code]).then(function (f) {
+      if (!f || !f.student) { it.state = 'blocked'; it.msg = 'الطالب مش موجود على السيرفر'; return; }
+      var cur = sanitizeRow(f.student);
+      if (it.base && fingerprint(cur) !== it.base) {
+        it.state = 'conflict'; it.server = cur;
+        it.msg = 'حد تاني عدّل الطالب ده بعد ما فتحته';
+        return;
+      }
+      return apiWrite('apiSyncUpdate', [it.cohort, it.code, it.base, it.data]).then(function (r) {
+        if (r && r.conflict) { it.state = 'conflict'; it.server = sanitizeRow(r.current || {}); it.msg = 'حد تاني عدّل الطالب ده'; return; }
+        if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || ['مرفوض']).join(' · '); return; }
+        it.state = 'done';
+      });
+    }).catch(function (e) {
+      var m = String((e && e.message) || '');
+      /* الجلسة خلصت أو الشبكة وقعت: يفضل في الطابور ونعيد المحاولة */
+      if (/انتهت الجلسة/.test(m)) { it.msg = m; return; }
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.msg = m; return; }
+      /* السيرفر ردّ برفض (صلاحيات/تحقق): إعادة المحاولة مش هتنفع — بنوقفها ونعرض السبب */
+      it.state = 'blocked';
+      it.msg = m || 'مرفوض من السيرفر';
+    });
+  }
+
+  /* ===== 8. الشاشات ===== */
+  function showModal(title, body, actions) {
+    var el = document.getElementById('modal');
+    if (!el) return;
+    el.innerHTML = '<div class="mbox"><h3>' + esc(title) + '</h3><div class="mbody">' + body + '</div>' +
+      '<div class="mact">' + actions.map(function (a, i) {
+        return '<button class="btn' + (a.primary ? ' primary' : '') + '" data-i="' + i + '">' + esc(a.label) + '</button>';
+      }).join('') + '</div></div>';
+    el.hidden = false;
+    Array.prototype.forEach.call(el.querySelectorAll('.mact button'), function (b) {
+      b.onclick = function () {
+        el.hidden = true; el.innerHTML = '';
+        actions[+b.getAttribute('data-i')].run();
+      };
+    });
+  }
+  function go(hash) {
+    if (location.hash === hash) render(); else location.hash = hash;
+  }
+  function route() {
+    var h = (location.hash || '#/home').replace(/^#\/?/, '');
+    var p = h.split('/');
+    return { name: p[0] || 'home', a: p[1] || '', b: decodeURIComponent(p[2] || '') };
+  }
+
+  function hdr(sub) { $('#hdrSub').textContent = sub || 'نظام إدارة الطلبة'; }
+  function hdrHtml(html) { $('#hdrSub').innerHTML = html; }
+
+  function netBar() {
+    var el = $('#net');
+    if (isOff()) {
+      el.hidden = false;
+      el.className = 'net';
+      el.textContent = 'أوفلاين — بتشوف آخر بيانات محفوظة (' + since(S.lastSync) + ')';
+    } else if (S.busy) {
+      el.hidden = false; el.className = 'net online';
+      el.textContent = 'بيحدّث البيانات…';
+    } else {
+      el.hidden = true;
+    }
+  }
+
+  function viewLogin(err) {
+    hdr('تسجيل الدخول');
+    var canOffline = !!S.verifier && isOff();
+    var html = '' +
+      '<div class="login">' +
+      '<div class="brand"><h2>لوحة إدارة معهد التمريض</h2>' +
+      '<p>معهد التمريض ببرج نور الحمص</p>' +
+      '<p class="dua">صلِّ على النبيّ ﷺ</p></div>' +
+      '<div class="card">' +
+      (err ? '<div class="err">' + esc(err) + '</div>' : '') +
+      '<label class="fld">اسم الدخول<input id="lu" autocomplete="username" inputmode="text"></label>' +
+      '<label class="fld">كلمة السر<input id="lp" type="password" autocomplete="current-password"></label>' +
+      '<button class="btn primary block" id="lb">دخول</button>' +
+      (isOff()
+        ? (S.verifier
+          ? '<div class="note">مفيش نت دلوقتي. تقدر تدخل بكلمة السر بتاعت آخر دخول على الجهاز، وتشوف آخر بيانات محفوظة.</div>'
+          : '<div class="note warn">مفيش نت، ومفيش دخول محفوظ على الجهاز ده. أول دخول لازم يكون والنت شغال.</div>')
+        : '') +
+      '</div>' +
+      '<p class="foot">تطوير: عبدالله محمود</p>' +
+      '</div>';
+    $('#app').innerHTML = html;
+    var lu = $('#lu'), lp = $('#lp'), lb = $('#lb');
+    if (S.verifier && S.verifier.user) lu.value = S.verifier.user;
+    function submit() {
+      var u = lu.value.trim(), p = lp.value;
+      if (!u || !p) { toast('اكتب اسم الدخول وكلمة السر', true); return; }
+      lb.disabled = true; lb.textContent = 'بيدخل…';
+      /* لو الجهاز متصل بنحاول أونلاين الأول، ولو الشبكة فشلت بنرجع للأوفلاين */
+      var run;
+      if (navigator.onLine) {
+        run = loginOnline(u, p).then(function (r) {
+          S.netFail = false;
+          if (r.otp) { go('#/otp'); return; }
+          return syncAll().then(function () { go('#/home'); });
+        }).catch(function (e) {
+          var m = String((e && e.message) || '');
+          if (/مفيش اتصال|انتهت مدة الاتصال/.test(m) && S.verifier) {
+            return loginOffline(u, p).then(function () { go('#/home'); });
+          }
+          throw e;
+        });
+      } else {
+        run = loginOffline(u, p).then(function () { go('#/home'); });
+      }
+      run.catch(function (e) {
+        lb.disabled = false; lb.textContent = 'دخول';
+        if (e.session) { S.session = null; }
+        viewLogin(e.message || 'تعذر الدخول');
+      });
+    }
+    lb.onclick = submit;
+    lp.onkeydown = function (e) { if (e.key === 'Enter') submit(); };
+    lu.onkeydown = function (e) { if (e.key === 'Enter') lp.focus(); };
+  }
+
+  function viewOtp(err) {
+    hdr('تأكيد الدخول');
+    var p = S.pending || {};
+    $('#app').innerHTML = '' +
+      '<div class="login"><div class="card">' +
+      '<h2>كود التأكيد</h2>' +
+      (err ? '<div class="err">' + esc(err) + '</div>' : '') +
+      '<p class="muted">' + (p.state === 'sent'
+        ? 'اتبعت كود 6 أرقام على البريد ' + esc(p.email || '')
+        : 'الطلب مستني موافقة مدير النظام. لما يتوافق هيوصلك كود على البريد ' + esc(p.email || '')) + '</p>' +
+      '<label class="fld">الكود<input id="oc" inputmode="numeric" maxlength="6" autocomplete="one-time-code" style="text-align:center;letter-spacing:6px;font-size:20px"></label>' +
+      '<button class="btn primary block" id="ob">تأكيد</button>' +
+      '<button class="btn ghost block" id="os">أعد التحقق من حالة الطلب</button>' +
+      '<button class="btn ghost block" id="oback">رجوع</button>' +
+      '</div></div>';
+    function verify() {
+      var c = ($('#oc').value || '').replace(/\D/g, '');
+      if (c.length !== 6) { toast('الكود 6 أرقام', true); return; }
+      $('#ob').disabled = true;
+      apiWrite('verifyOtp', [p.id, c], '').then(function (r) {
+        if (r && r.token) {
+          return saveSession(r).then(function () { S.pending = null; return syncAll(); }).then(function () { go('#/home'); });
+        }
+        throw new Error((r && r.error) || 'الكود غلط');
+      }).catch(function (e) { $('#ob').disabled = false; viewOtp(e.message); });
+    }
+    function recheck() {
+      apiWrite('checkRequest', [p.id], '').then(function (r) {
+        if (r && r.state) p.state = (r.state === 'sent') ? 'sent' : r.state;
+        if (r && r.state === 'rejected') { S.pending = null; go('#/login'); toast('الطلب اترفض', true); return; }
+        viewOtp(r && r.error ? r.error : '');
+      }).catch(function (e) { toast(e.message, true); });
+    }
+    $('#ob').onclick = verify;
+    $('#os').onclick = recheck;
+    $('#oback').onclick = function () { S.pending = null; go('#/login'); };
+  }
+
+  function pendingCard() {
+    var pend = myItems().filter(function (it) { return it.state === 'pending'; });
+    var conf = conflictItems();
+    var blk = blockedItems();
+    if (!pend.length && !conf.length && !blk.length) return '';
+    var out = '<div class="card"><h2>مستني المزامنة</h2>';
+    if (pend.length) {
+      out += '<div class="muted">' + pend.length + ' تعديل محفوظ على الجهاز، هيتبعت أول ما النت يرجع.</div>' +
+        pend.map(function (it) {
+          return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-warn">مستني</span></div>';
+        }).join('') +
+        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>';
+    }
+    if (conf.length) {
+      out += '<h3 style="color:var(--bad)">تعارض — حد تاني عدّل نفس الطالب</h3>' +
+        conf.map(function (it) {
+          var sv = it.server || {};
+          return '<div class="docrow" style="display:block">' +
+            '<div><b>' + esc(it.label || it.code) + '</b></div>' +
+            '<div class="muted">اللي انت عدّلته: ' + esc([it.data.name, it.data.phone, it.data.gov, it.data.group].filter(Boolean).join(' · ')) + '</div>' +
+            '<div class="muted">اللي على السيرفر: ' + esc([sv.name, sv.phone, sv.gov, sv.group].filter(Boolean).join(' · ')) + '</div>' +
+            '<div class="bar" style="margin-top:8px">' +
+            '<button class="mini" data-take="' + esc(it.opId) + '">استخدم نسختي</button>' +
+            '<button class="mini" data-drop="' + esc(it.opId) + '">سيب نسخة السيرفر</button>' +
+            '</div></div>';
+        }).join('');
+    }
+    if (blk.length) {
+      out += '<h3 style="color:var(--bad)">اترفض على السيرفر</h3>' +
+        blk.map(function (it) {
+          return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-bad">' + esc(it.msg || 'مرفوض') + '</span></div>';
+        }).join('');
+    }
+    return out + '</div>';
+  }
+
+  function viewHome() {
+    hdr(S.session ? (S.session.name || 'الرئيسية') : 'الرئيسية');
+    if (!S.session) { go('#/login'); return; }
+    var cards = S.cohorts.map(function (c) {
+      return '<button data-k="' + esc(c.key) + '"><b>' + fixYears(esc(c.label)) + '</b>' +
+        '<span dir="ltr">' + esc(c.year || '') + '</span><em>' + esc(c.count != null ? c.count : '—') + '</em>' +
+        '<span>طالب</span></button>';
+    }).join('');
+    $('#app').innerHTML = '' +
+      '<div class="card tight">' +
+      '<div class="bar">' +
+      '<span class="chip">' + (isOff() ? 'أوفلاين' : 'متصل') + '</span>' +
+      '<span class="chip">آخر تحديث: ' + esc(since(S.lastSync)) + '</span>' +
+      (S.session.role ? '<span class="chip">' + esc(S.session.role) + '</span>' : '') +
+      '</div>' +
+      '<div class="muted">' + esc(fmt(S.lastSync)) + '</div>' +
+      (S.syncErr && !isOff() ? '<div class="err" style="margin-top:10px">' + esc(S.syncErr) + '</div>' : '') +
+      '<div class="bar" style="margin-top:10px">' +
+      '<button class="btn primary" id="btnSync"' + (isOff() || S.busy ? ' disabled' : '') + '>' + (S.busy ? 'بيحدّث…' : 'تحديث البيانات') + '</button>' +
+      '<button class="btn" id="btnOut">خروج</button>' +
+      '</div></div>' +
+      pendingCard() +
+      (S.cohorts.length
+        ? '<div class="cohort">' + cards + '</div>'
+        : '<div class="card"><div class="empty">مفيش فرق محفوظة على الجهاز.<br>اتصل بالنت واعمل تحديث.</div></div>') +
+      '<p class="foot">نسخة الأوفلاين — البيانات بتتحفظ على الجهاز ده بس، والرقم القومي مقنّع</p>';
+    Array.prototype.forEach.call(document.querySelectorAll('.cohort button'), function (b) {
+      b.onclick = function () { go('#/students/' + b.getAttribute('data-k')); };
+    });
+    $('#btnSync').onclick = function () { syncAll().then(function () { return flushOutbox(); }); };
+    var bf = $('#btnFlush');
+    if (bf) bf.onclick = function () { flushOutbox(); };
+    Array.prototype.forEach.call(document.querySelectorAll('[data-take]'), function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-take');
+        var it = myItems().filter(function (x) { return x.opId === id; })[0];
+        if (!it) return;
+        it.base = fingerprint(it.server || {});      /* الأساس بقى نسخة السيرفر */
+        it.state = 'pending'; it.server = null; it.msg = '';
+        saveOutbox().then(function () { flushOutbox(); });
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-drop]'), function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-drop');
+        S.outbox = S.outbox.filter(function (x) { return x.opId !== id; });
+        saveOutbox().then(function () { render(); });
+      };
+    });
+    $('#btnOut').onclick = function () { logout({}); };
+  }
+
+  function viewStudents(cohortKey) {
+    var c = S.cohorts.filter(function (x) { return x.key === cohortKey; })[0] || { label: 'الفرقة', key: cohortKey };
+    hdrHtml(fixYears(esc(c.label)));
+    $('#app').innerHTML = '<div class="card"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>';
+    getStudents(cohortKey).then(function (data) {
+      if (!data) {
+        $('#app').innerHTML = '<button class="back" onclick="history.back()">‹ رجوع</button>' +
+          '<div class="card"><div class="empty">مفيش بيانات محفوظة للفرقة دي.<br>افتح النت واعمل تحديث.</div></div>';
+        return;
+      }
+      var rows = data.rows || [];
+      var html = '' +
+        '<button class="back" id="bk">‹ رجوع</button>' +
+        '<div class="bar"><span class="chip">' + esc(rows.length) + ' طالب</span>' +
+        '<span class="chip">مكتمل: ' + esc(data.verified != null ? data.verified : '—') + '</span>' +
+        (isOff() ? '<span class="chip">محفوظ</span>' : '') + '</div>' +
+        '<input class="search" id="q" placeholder="ابحث بالاسم أو الكود أو الرقم القومي" autocomplete="off">' +
+        '<div class="list" id="list"></div>';
+      $('#app').innerHTML = html;
+      $('#bk').onclick = function () { go('#/home'); };
+      function paint(filter) {
+        var f = normAr(filter);
+        var out = rows.filter(function (r) {
+          if (!f) return true;
+          return normAr(r.name + ' ' + r.code + ' ' + r.nid + ' ' + r.phone).indexOf(f) >= 0;
+        });
+        var shown = out.slice(0, 400);
+        $('#list').innerHTML = shown.length ? shown.map(function (r) {
+          var pill = r.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>'
+            : (r.verify ? '<span class="pill p-warn">' + esc(r.verify) + '</span>' : '<span class="pill p-off">—</span>');
+          return '<div class="item" data-code="' + esc(r.code) + '">' +
+            '<div class="nm"><b>' + esc(r.name) + '</b><span class="mono">' + esc(r.code) + '</span></div>' +
+            pill + '<span class="go">‹</span></div>';
+        }).join('') : '<div class="empty">مفيش نتيجة</div>';
+        if (out.length > shown.length) {
+          $('#list').innerHTML += '<div class="muted" style="text-align:center;padding:8px">بيبان أول ' + shown.length + ' من ' + out.length + ' — اكتب في البحث</div>';
+        }
+        Array.prototype.forEach.call(document.querySelectorAll('#list .item'), function (el) {
+          el.onclick = function () { go('#/student/' + cohortKey + '/' + encodeURIComponent(el.getAttribute('data-code'))); };
+        });
+      }
+      paint('');
+      $('#q').oninput = function (e) { paint(e.target.value); };
+    });
+  }
+
+  function viewStudent(cohortKey, code) {
+    hdr('ملف الطالب');
+    $('#app').innerHTML = '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
+    Promise.all([getStudents(cohortKey), getDocs(cohortKey), loadFile(cohortKey, code)]).then(function (r) {
+      var list = r[0], docs = r[1], file = r[2];
+      var st = (file && file.student) || ((list && list.rows || []).filter(function (x) { return x.code === code; })[0]);
+      if (!st) {
+        $('#app').innerHTML = '<button class="back" id="bk">‹ رجوع</button><div class="card"><div class="empty">الطالب مش موجود في البيانات المحفوظة.</div></div>';
+        $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+        return;
+      }
+      var docRows = '';
+      if (file && file.docs && file.docs.length) {
+        docRows = file.docs.map(function (d) {
+          var ok = d.status === 'مستلم';
+          return '<div class="docrow"><span>' + esc(d.name) + '</span>' +
+            (ok ? '<span class="pill p-ok">مستلم</span>' : '<span class="pill p-bad">' + esc(d.status || 'ناقص') + '</span>') + '</div>';
+        }).join('');
+      } else if (docs && docs.perDoc) {
+        var miss = (docs.missing || []).filter(function (m) { return m.code === code; })[0];
+        var missNames = miss ? miss.missing : [];
+        docRows = docs.perDoc.map(function (d) {
+          var isMiss = missNames.indexOf(d.name) >= 0;
+          return '<div class="docrow"><span>' + esc(d.name) + '</span>' +
+            (isMiss ? '<span class="pill p-bad">ناقص</span>' : '<span class="pill p-ok">مستلم</span>') + '</div>';
+        }).join('') + '<div class="muted" style="margin-top:8px">حالة المستندات من آخر تحديث للمستندات' +
+          (file ? '' : ' — افتح النت لتحميل ملف الطالب كامل') + '.</div>';
+      } else {
+        docRows = '<div class="muted">ملف المستندات مش محفوظ على الجهاز.</div>';
+      }
+      var payRows = '';
+      if (file && file.payments && file.payments.length) {
+        payRows = file.payments.map(function (p) {
+          return '<div class="docrow"><span>' + esc(p.itemName || p.item || p.name || 'سداد') + '</span><span class="mono">' + esc(p.amount || '') + '</span></div>';
+        }).join('');
+      }
+      $('#app').innerHTML = '' +
+        '<button class="back" id="bk">‹ رجوع</button>' +
+        '<div class="bar" style="margin-bottom:10px"><button class="btn primary" id="btnEdit">تعديل البيانات</button></div>' +
+        '<div class="card">' +
+        '<h2 style="font-size:15px;margin-bottom:8px">' + esc(st.name) + '</h2>' +
+        '<div class="bar"><span class="chip mono">' + esc(st.code) + '</span>' +
+        (st.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>' : (st.verify ? '<span class="pill p-warn">' + esc(st.verify) + '</span>' : '')) +
+        (isOff() ? '<span class="chip">أوفلاين</span>' : '') + '</div>' +
+        '<div class="kv">' +
+        '<div><span>الرقم القومي</span><b class="mono">' + esc(st.nid || '—') + '</b>' +
+        (String(st.nid || '').indexOf('•') >= 0 ? '<span style="display:block;font-size:10px;color:var(--muted)">مقنّع — الكامل وقت الاتصال</span>' : '') + '</div>' +
+        '<div><span>تليفون ولي الأمر</span><b class="mono">' + esc(st.phone || '—') + '</b></div>' +
+        '<div><span>المحافظة</span><b>' + esc(st.gov || '—') + '</b></div>' +
+        '<div><span>الجروب</span><b>' + esc(st.group || '—') + '</b></div>' +
+        '<div><span>نوع الطالب</span><b>' + esc(st.type || '—') + '</b></div>' +
+        '<div><span>حالة السداد</span><b>' + esc(st.pay || '—') + '</b></div>' +
+        '</div>' +
+        (st.notes ? '<div class="note">' + esc(st.notes) + '</div>' : '') +
+        '</div>' +
+        '<div class="card"><h3>المستندات</h3>' + docRows + '</div>' +
+        (payRows ? '<div class="card"><h3>المدفوعات</h3>' + payRows + '</div>' : '') +
+        '<p class="foot">البيانات من آخر تحديث: ' + esc(fmt(S.lastSync)) + '</p>';
+      $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+      $('#btnEdit').onclick = function () { go('#/edit/' + cohortKey + '/' + encodeURIComponent(code)); };
+    });
+  }
+
+  function viewEdit(cohortKey, code) {
+    hdr('تعديل بيانات الطالب');
+    getStudents(cohortKey).then(function (data) {
+      var row = ((data && data.rows) || []).filter(function (x) { return x.code === code; })[0];
+      if (!row) {
+        $('#app').innerHTML = '<button class="back" id="bk">‹ رجوع</button><div class="card"><div class="empty">الطالب مش موجود في البيانات المحفوظة.</div></div>';
+        $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+        return;
+      }
+      var base = fingerprint(row);
+      $('#app').innerHTML = '' +
+        '<button class="back" id="bk">‹ رجوع</button>' +
+        '<div class="card">' +
+        '<h2>' + esc(row.name) + '</h2>' +
+        '<p class="muted" style="margin-bottom:12px">الرقم القومي والكود بيتعدلوا من النظام الأصلي بس.</p>' +
+        '<label class="fld">الاسم<input id="fName" value="' + esc(row.name) + '"></label>' +
+        '<label class="fld">تليفون ولي الأمر<input id="fPhone" value="' + esc(row.phone) + '" inputmode="tel"></label>' +
+        '<label class="fld">المحافظة<input id="fGov" value="' + esc(row.gov) + '"></label>' +
+        '<label class="fld">الجروب<input id="fGroup" value="' + esc(row.group) + '"></label>' +
+        '<label class="fld">نوع الطالب<input id="fType" value="' + esc(row.type) + '"></label>' +
+        '<label class="fld">ملاحظات<input id="fNotes" value="' + esc(row.notes) + '"></label>' +
+        '<button class="btn primary block" id="fSave">حفظ</button>' +
+        '<div class="note">' + (isOff() ? 'مفيش نت — التعديل هيتحفظ على الجهاز ويتزامن لما النت يرجع.' : 'التعديل هيتبعت للسيرفر فورًا بعد الحفظ.') + '</div>' +
+        '</div>';
+      $('#bk').onclick = function () { go('#/student/' + cohortKey + '/' + encodeURIComponent(code)); };
+      $('#fSave').onclick = function () {
+        var d = {
+          name: $('#fName').value.trim(), phone: $('#fPhone').value.trim(),
+          gov: $('#fGov').value.trim(), group: $('#fGroup').value.trim(),
+          type: $('#fType').value.trim(), notes: $('#fNotes').value.trim()
+        };
+        if (!d.name) { toast('الاسم مطلوب', true); return; }
+        var label = d.name + ' — ' + code;
+        queueEdit(cohortKey, code, base, d, label).then(function () {
+          toast('اتحفظ — ' + (isOff() ? 'هيتزامن لما النت يرجع' : 'بيتبعت للسيرفر'));
+          go('#/student/' + cohortKey + '/' + encodeURIComponent(code));
+        });
+      };
+    });
+  }
+
+  function render() {
+    netBar();
+    if (!S.session) {
+      var r = route();
+      if (r.name === 'otp' && S.pending) return viewOtp();
+      return viewLogin();
+    }
+    var t = route();
+    if (t.name === 'students' && t.a) return viewStudents(t.a);
+    if (t.name === 'student' && t.a && t.b) return viewStudent(t.a, t.b);
+    if (t.name === 'edit' && t.a && t.b) return viewEdit(t.a, t.b);
+    return viewHome();
+  }
+
+  /* ===== 9. التشغيل ===== */
+  window.addEventListener('hashchange', render);
+  window.addEventListener('online', function () { S.netFail = false; netBar(); if (S.session) syncAll().then(function () { return flushOutbox(); }); else render(); });
+  window.addEventListener('offline', function () { netBar(); render(); });
+
+  loadLocal().then(function () {
+    if (!location.hash) location.hash = S.session ? '#/home' : '#/login';
+    render();
+    if (S.session && navigator.onLine) syncAll().then(function () { return flushOutbox(); });
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').then(function (reg) {
+        reg.addEventListener('updatefound', function () {
+          var nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', function () {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              toast('فيه تحديث للنسخة — اقفل وافتح التطبيق');
+            }
+          });
+        });
+      }).catch(function () { });
+    }
+  });
+})();
