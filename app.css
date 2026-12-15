@@ -27,6 +27,7 @@ button{font-family:inherit}
 /* ===== شريط الحالة ===== */
 .net{background:#7a2f2a;color:#fff;font-size:12px;padding:7px 14px;text-align:center;margin:-12px -14px 10px}
 .net.online{background:#245f43}
+.net.warn{background:#8a5a00}
 
 /* ===== الحاوية ===== */
 .wrap{max-width:900px;margin:0 auto;padding:14px 12px 70px}
