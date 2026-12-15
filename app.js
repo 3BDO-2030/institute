@@ -1656,10 +1656,12 @@
   }
   function resolveTake(it) {
     if (it.conflicts && it.conflicts.length) {
-      /* نسختي في الحقول اللي اختلفت بس — والباقي بيفضل زي ما هو على السيرفر */
-      it.base = it.base || {};
-      it.fields = it.fields || {};
-      it.conflicts.forEach(function (c) { it.base[c.f] = c.theirs; it.fields[c.f] = c.mine; });
+      /* نسختي في الحقول اللي اختلفت بس — والباقي بيفضل زي ما هو على السيرفر.
+         الأساس اللي المزامنة بتقارن بيه هو snapshot (مش it.base، اللي بيبقى بصمة
+         نصية)، فبنحرّك الحقول اللي اتاخدت من السيرفر جوه الـsnapshot. قبل كده
+         كان بيكتب على نص، فـ«استخدم نسختي» كانت بترمي ومتعملش حاجة. */
+      it.snapshot = (it.snapshot && typeof it.snapshot === 'object') ? Object.assign({}, it.snapshot) : {};
+      it.conflicts.forEach(function (c) { it.snapshot[c.f] = c.theirs; });
       it.conflicts = null;
     } else if (it.kind === 'att' && it.server && it.server.code) {
       it.base = (it.base && typeof it.base === 'object') ? it.base : {};
