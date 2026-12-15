@@ -100,8 +100,15 @@ test.describe('the queue the staff member never sees', () => {
     await expect(page.locator('#app'), 'the card says when the next attempt is')
       .toContainText('هيتبعت تاني بعد', { timeout: 20000 });
 
-    /* the connection is back, but the item is inside its wait: an automatic
-       attempt must respect it and change nothing on the server */
+    /* Freeze the page clock so the wait cannot expire underneath the test: the
+       backoff is real time, and a busy machine made this spec race its own
+       window. With the clock installed the item is provably still inside it. */
+    /* Freeze Date (not the timers) so the wait cannot expire underneath the
+       test: the backoff is real time, and a busy machine made this spec race
+       its own window. With Date frozen the item is provably still inside it,
+       while the app's own timers keep running normally. */
+    await page.clock.setFixedTime(Date.now());
+
     world.mode = 'ok';
     const phoneOnServer = () => world.roster.C1.students.filter(s => s.code === 'TEST-001')[0].phone;
     const beforePhone = phoneOnServer();
