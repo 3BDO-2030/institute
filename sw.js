@@ -25,6 +25,29 @@ function navFetch(req) {
   });
 }
 
+/* نفس فكرة navFetch لملفات الهيكل، بس بسقف أقصر: ملف صغير على شبكة بطيئة
+   ما يستاهلش يقعد الشاشة مستنية، والكاش موجود كبديل */
+var FILE_TIMEOUT_MS = 5000;
+function fileFetch(req) {
+  return new Promise(function (resolve, reject) {
+    var done = false;
+    var t = setTimeout(function () {
+      if (done) return; done = true; reject(new Error('file timeout'));
+    }, FILE_TIMEOUT_MS);
+    fetch(req).then(function (r) {
+      if (done) return; done = true; clearTimeout(t);
+      if (!r || !r.ok) { reject(new Error('bad status ' + (r && r.status))); return; }
+      if (r.type === 'basic') {
+        var copy = r.clone();
+        caches.open(V).then(function (c) { c.put(req, copy); }).catch(function () { });
+      }
+      resolve(r);
+    }, function (e) {
+      if (done) return; done = true; clearTimeout(t); reject(e);
+    });
+  });
+}
+
 self.addEventListener('install', function (e) {
   e.waitUntil(
     caches.open(V).then(function (c) {
@@ -70,15 +93,13 @@ self.addEventListener('fetch', function (e) {
     return;
   }
 
+  /* ملفات الهيكل: الشبكة الأول (بسقف وقت) والكاش لو الشبكة وقعت أو اتأخرت.
+     قبل كده كانت الكاش الأول، فأي نشر بيغيّر app.js من غير ما يرفع رقم النسخة
+     كان بيوصل HTML جديد مع app.js قديم — نصّ تطبيق. دلوقتي الاتنين من نفس النشر. */
   e.respondWith(
-    caches.match(req).then(function (hit) {
-      if (hit) return hit;
-      return fetch(req).then(function (r) {
-        if (r && r.ok && r.type === 'basic') {
-          var copy = r.clone();
-          caches.open(V).then(function (c) { c.put(req, copy); });
-        }
-        return r;
+    fileFetch(req).catch(function () {
+      return caches.match(req).then(function (hit) {
+        return hit || new Response('', { status: 504, headers: { 'content-type': 'text/plain' } });
       });
     })
   );
