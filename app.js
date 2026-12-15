@@ -720,7 +720,8 @@
     }).catch(function () { return false; });
   }
   function myItems() { return (S.outbox || []).filter(function (it) { return it.owner === S.owner; }); }
-  function pendingCount() { return myItems().filter(function (it) { return it.state === 'pending'; }).length; }
+  function isWaiting(it) { return it.state === 'pending' || it.state === 'sending'; }
+  function pendingCount() { return myItems().filter(isWaiting).length; }
   function conflictItems() { return myItems().filter(function (it) { return it.state === 'conflict'; }); }
   function blockedItems() { return myItems().filter(function (it) { return it.state === 'blocked'; }); }
   function unverifiedItems() { return myItems().filter(function (it) { return it.state === 'unverified'; }); }
@@ -789,7 +790,12 @@
       return saveOutbox();
     })
       .then(function () { if (!isOff()) return syncAll(); })
-      .catch(function () { S.flushing = false; });
+      .catch(function () {
+        S.flushing = false;
+        /* لو السلسلة وقعت، البنود اللي في نص الإرسال ترجع مستنية وتفضل ظاهرة */
+        S.outbox.forEach(function (it) { if (it.state === 'sending') it.state = 'pending'; });
+        saveOutbox();
+      });
   }
 
   /* حضور محاضرة: بنقارن اللي اتسجّل على السيرفر باللي كان وقت الفتح، والاختلاف بيتعرض مش بيتكتب فوقه */
@@ -1213,14 +1219,15 @@
   }
 
   function pendingCard() {
-    var pend = myItems().filter(function (it) { return it.state === 'pending'; });
+    var pend = myItems().filter(isWaiting);
     var conf = conflictItems();
     var blk = blockedItems();
     var unv = unverifiedItems();
     if (!pend.length && !conf.length && !blk.length && !unv.length) return '';
     var out = '<div class="card"><h2>مستني المزامنة</h2>';
     if (pend.length) {
-      out += '<div class="muted">' + pend.length + ' تعديل محفوظ على الجهاز، هيتبعت أول ما النت يرجع.</div>' +
+      out += '<div class="strip">التعديل محفوظ على الجهاز وهيتبعت أول ما الاتصال يرجع.</div>' +
+        '<div class="muted">' + pend.length + ' تعديل مستني المزامنة.</div>' +
         pend.map(function (it) {
           return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-warn">مستني</span></div>';
         }).join('') +
@@ -1430,7 +1437,7 @@
       }
       /* تعديل محفوظ على الجهاز ولسه ما اتبعتش: نعرض قيمته ونقول إنها مستنية */
       var pend = myItems().filter(function (it) {
-        return it.kind === 'update' && it.cohort === cohortKey && it.code === code && it.state === 'pending';
+        return it.kind === 'update' && it.cohort === cohortKey && it.code === code && isWaiting(it);
       })[0];
       if (pend) {
         st = Object.assign({}, st, {
