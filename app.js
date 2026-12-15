@@ -714,14 +714,18 @@
     if (!keys.length) return Promise.resolve([]);
     return db().then(function (d) {
       return new Promise(function (res) {
-        var t = d.transaction('kv', 'readonly').objectStore('kv');
+        /* المعاملة هي اللي بتبلّغ بالانتهاء، مش المخزن — لو استنى على المخزن
+           الوعد ما بيتقفلش أبداً والتطبيق يفضل معلّق على شاشة القفل. */
+        var tx = d.transaction('kv', 'readonly');
+        var store = tx.objectStore('kv');
         var out = {};
         keys.forEach(function (k) {
-          var q = t.get(k);
+          var q = store.get(k);
           q.onsuccess = function () { if (q.result) out[k] = q.result; };
         });
-        t.oncomplete = function () { res(out); };
-        t.onerror = function () { res(out); };
+        tx.oncomplete = function () { res(out); };
+        tx.onerror = function () { res(out); };
+        tx.onabort = function () { res(out); };
       });
     }).then(function (rows) {
       return Promise.all(keys.map(function (k) {
