@@ -170,7 +170,7 @@
       if (params.opId) url += '&opId=' + encodeURIComponent(params.opId);
       var s = document.createElement('script');
       var done = false;
-      var t = setTimeout(function () { S.netFail = true; finish(new Error('انتهت مدة الاتصال بالسيرفر')); }, timeoutMs || 20000);
+      var t = setTimeout(function () { S.netFail = true; finish(new Error('انتهت مدة الاتصال بالسيرفر')); }, timeoutMs || 12000);
       function finish(err, data) {
         if (done) return;
         done = true;
@@ -196,13 +196,13 @@
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: body
     }).then(function () {
-      var deadline = Date.now() + 50000;
-      var wait = 700;
+      var deadline = Date.now() + 15000;
+      var wait = 600;
       function poll() {
-        if (Date.now() > deadline) throw new Error('العملية اتبعتت بس لسه ما اتأكدتش');
+        if (Date.now() > deadline) throw new Error('السيرفر مش بيرد — العملية محفوظة وهنعيد المحاولة');
         return sleep(wait).then(function () {
           wait = Math.min(wait + 300, 2200);
-          return jsonp({ fn: 'opResult', opId: opId }, 20000).catch(function () { return null; });
+          return jsonp({ fn: 'opResult', opId: opId }, 8000).catch(function () { return null; });
         }).then(function (r) {
           if (r && r.state === 'done') return r;
           return poll();
