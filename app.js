@@ -1059,7 +1059,13 @@
   function netErr(it) {
     return function (e) {
       var m = String((e && e.message) || '');
-      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return saveItem(it); }
+      if (/انتهت الجلسة/.test(m)) {
+        /* الجلسة خلصت: البند يفضل مستني، والموظف لازم يشوف شاشة الدخول
+           تاني بدل ما يفضل واقف على فورم مش هينفع يحفظ منه */
+        it.state = 'pending'; it.msg = m;
+        S.session = null;
+        return saveItem(it).then(function () { render(); });
+      }
       if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError|ما ردّش في الوقت|رد غير مفهوم|رد ناقص|مفيش نتيجة|\b5\d\d\b/.test(m)) {
         /* إعادة المحاولة بتباعد متزايد: محاولة ورا التانية من غير فواصل بتستهلك
            نت وجهاز، و50 محاولة مش هتحل حاجة المحاولة الأولى ماحلّتهاش */
