@@ -2014,7 +2014,8 @@
         '<button class="back" id="bk">‹ رجوع</button>' +
         '<div class="card tight">' +
         (p ? '<div class="pendstrip">حضور محفوظ على الجهاز — هيتبعت لما النت يرجع</div>' : '') +
-        '<div class="bar"><span class="chip mono">' + esc(session) + '</span><span class="chip">' + esc((d && d.date) || '') + '</span></div>' +
+        '<div class="bar"><span class="chip mono" dir="ltr">' + esc(session) + '</span>' +
+        '<span class="chip mono" dir="ltr">' + esc((d && d.date) || '') + '</span></div>' +
         '<div class="bar" style="margin-top:8px"><span class="muted" id="attCount"></span></div>' +
         '</div>' +
         '<input class="search" id="q" placeholder="ابحث بالاسم أو الكود" autocomplete="off">' +
