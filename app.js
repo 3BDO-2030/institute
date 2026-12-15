@@ -186,7 +186,7 @@
     });
   }
 
-  function postCall(fn, token, args) {
+  function postCall(fn, token, args, deadlineMs) {
     var opId = uid();
     var body = JSON.stringify({ fn: fn, token: token || '', args: args || [], opId: opId });
     return fetch(API_BASE + '?p=api', {
@@ -196,7 +196,7 @@
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: body
     }).then(function () {
-      var deadline = Date.now() + 15000;
+      var deadline = Date.now() + (deadlineMs || 15000);
       var wait = 600;
       function poll() {
         if (Date.now() > deadline) throw new Error('السيرفر مش بيرد — العملية محفوظة وهنعيد المحاولة');
@@ -221,6 +221,11 @@
     }
     return r.result;
   }
+  /* القراءة بقت بتمشي على نفس مسار POST: التوكن في جسم الطلب، مش في رابط.
+     الرابط الوحيد اللي بيتنادى بعد كده هو opResult برقم العملية بس. */
+  /* القراءة لسه على مسار الرابط: البوابة مش بتقبل قراءة على POST، ولما تقبلها
+     بترجّع صفحة HTML مش JSON، فالتحويل لـPOST لوحده هيبطّأ كل قراءة للضعف
+     من غير ما يشيل التوكن من الرابط. التغيير الصح على السيرفر — تحت. */
   function apiRead(fn, args) {
     return jsonp({ fn: fn, token: S.session ? S.session.token : '', args: args || [] }).then(function (r) {
       S.netFail = false;
@@ -239,7 +244,7 @@
     session: null, verifier: null, cohorts: [], lastSync: 0,
     offline: !navigator.onLine, syncErr: '', busy: false, netFail: false,
     pending: null, view: null,
-    owner: '', lastOwner: '', outbox: [], flushing: false
+    owner: '', lastOwner: '', outbox: [], flushing: false, locked: false, hiddenAt: 0
   };
 
   /* ===== 6. الدخول ===== */
@@ -253,22 +258,77 @@
     for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
     return b;
   }
-  function derive(pass, saltB64) {
+  var PBKDF2_ITER = 600000;          /* كان 150 ألف — أبطأ في التخمين على جهاز مسروق */
+  function derive(pass, saltB64, iter) {
     var enc = new TextEncoder();
     return crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']).then(function (k) {
-      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(saltB64), iterations: 150000, hash: 'SHA-256' }, k, 256);
+      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(saltB64), iterations: iter || PBKDF2_ITER, hash: 'SHA-256' }, k, 256);
     }).then(b64);
   }
   function makeVerifier(user, pass) {
     var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
-    return derive(pass, salt).then(function (hash) {
-      return { user: user, salt: salt, hash: hash, at: Date.now() };
+    return derive(pass, salt, PBKDF2_ITER).then(function (hash) {
+      return { user: user, salt: salt, hash: hash, iter: PBKDF2_ITER, at: Date.now() };
     });
   }
   function checkVerifier(user, pass) {
     var v = S.verifier;
     if (!v || v.user !== user) return Promise.resolve(false);
-    return derive(pass, v.salt).then(function (h) { return h === v.hash; });
+    return derive(pass, v.salt, v.iter || 150000).then(function (h) { return h === v.hash; });
+  }
+
+  /* ===== القفل: بعد 10 محاولات غلط بنمسح كل حاجة على الجهاز ===== */
+  var LOCK_TRIES = 10;
+  function bumpUnlockFail() {
+    return kvGet('unlockFails').then(function (r) {
+      var n = (r ? (r.v || 0) : 0) + 1;
+      return kvPut('unlockFails', n).then(function () { return n; });
+    });
+  }
+  function clearUnlockFail() { return kvDel('unlockFails'); }
+  function nukeDevice(owner) {
+    var me = owner || S.owner;
+    return wipeUser(me, false).then(function () { return kvDel('session'); })
+      .then(function () { return kvDel('verifier'); })
+      .then(function () { return kvDel('unlockFails'); })
+      .then(function () {
+        S.session = null; S.verifier = null; S.cohorts = []; S.outbox = []; S.lastSync = 0; S.locked = false;
+      });
+  }
+
+  /* القفل بيشتغل لو الجلسة المحفوظة خلص وقتها، أو بعد دقايق في الخلفية، أو بالزرار */
+  function shouldLock() {
+    if (!S.session) return false;
+    if (!S.verifier) return false;                       /* مفيش كلمة سر محفوظة — الدخول نفسه مطلوب */
+    if (S.session.exp && Date.now() > S.session.exp) return true;
+    return !!S.locked;
+  }
+
+  function lockNow(reason) {
+    S.locked = true;
+    render();
+    if (reason) toast(reason);
+  }
+
+  function unlock(pass) {
+    return checkVerifier(S.owner, pass).then(function (ok) {
+      if (!ok) {
+        return bumpUnlockFail().then(function (n) {
+          if (n >= LOCK_TRIES) {
+            return nukeDevice().then(function () {
+              toast('محاولات كتير غلط — اتمسحت البيانات من الجهاز', true);
+              go('#/login'); render();
+            });
+          }
+          throw new Error('كلمة السر غلط — فاضل ' + (LOCK_TRIES - n) + ' محاولة');
+        });
+      }
+      return clearUnlockFail().then(function () {
+        S.locked = false;
+        S.session.exp = Date.now() + SESSION_MS;   /* جلسة محلية جديدة */
+        return kvPut('session', S.session).then(function () { render(); });
+      });
+    });
   }
 
   function saveSession(r) {
@@ -571,6 +631,28 @@
     lu.onkeydown = function (e) { if (e.key === 'Enter') lp.focus(); };
   }
 
+  function viewLock(err) {
+    hdr('مقفول');
+    $('#app').innerHTML = '' +
+      '<div class="login"><div class="card">' +
+      '<h2>التطبيق مقفول</h2>' +
+      '<p class="muted" style="margin-bottom:12px">اكتب كلمة السر عشان ترجع للبيانات المحفوظة على الجهاز.</p>' +
+      (err ? '<div class="err">' + esc(err) + '</div>' : '') +
+      '<label class="fld">كلمة السر<input id="lk" type="password" autocomplete="current-password"></label>' +
+      '<button class="btn primary block" id="lbk">فتح</button>' +
+      '<button class="btn ghost block" id="lko">خروج ومسح البيانات</button>' +
+      '</div></div>';
+    var go1 = function () {
+      var p = $('#lk').value;
+      if (!p) { toast('اكتب كلمة السر', true); return; }
+      $('#lbk').disabled = true;
+      unlock(p).catch(function (e) { $('#lbk').disabled = false; viewLock(e.message); });
+    };
+    $('#lbk').onclick = go1;
+    $('#lk').onkeydown = function (e) { if (e.key === 'Enter') go1(); };
+    $('#lko').onclick = function () { nukeDevice().then(function () { go('#/login'); toast('اتمسحت البيانات من الجهاز'); }); };
+  }
+
   function viewOtp(err) {
     hdr('تأكيد الدخول');
     var p = S.pending || {};
@@ -664,6 +746,7 @@
       (S.syncErr && !isOff() ? '<div class="err" style="margin-top:10px">' + esc(S.syncErr) + '</div>' : '') +
       '<div class="bar" style="margin-top:10px">' +
       '<button class="btn primary" id="btnSync"' + (isOff() || S.busy ? ' disabled' : '') + '>' + (S.busy ? 'بيحدّث…' : 'تحديث البيانات') + '</button>' +
+      '<button class="btn" id="btnLock">قفل</button>' +
       '<button class="btn" id="btnOut">خروج</button>' +
       '</div></div>' +
       pendingCard() +
@@ -694,6 +777,7 @@
         saveOutbox().then(function () { render(); });
       };
     });
+    $('#btnLock').onclick = function () { S.locked = true; go('#/home'); render(); toast('اتقفل'); };
     $('#btnOut').onclick = function () { logout({}); };
   }
 
@@ -849,6 +933,7 @@
 
   function render() {
     netBar();
+    if (S.session && shouldLock()) return viewLock();
     if (!S.session) {
       var r = route();
       if (r.name === 'otp' && S.pending) return viewOtp();
@@ -865,6 +950,12 @@
   window.addEventListener('hashchange', render);
   window.addEventListener('online', function () { S.netFail = false; netBar(); if (S.session) syncAll().then(function () { return flushOutbox(); }); else render(); });
   window.addEventListener('offline', function () { netBar(); render(); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { S.hiddenAt = Date.now(); return; }
+    var away = S.hiddenAt ? Date.now() - S.hiddenAt : 0;
+    if (S.session && S.verifier && away > 3 * 60 * 1000) { S.locked = true; render(); }
+    S.hiddenAt = 0;
+  });
 
   loadLocal().then(function () {
     if (!location.hash) location.hash = S.session ? '#/home' : '#/login';
