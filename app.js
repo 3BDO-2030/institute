@@ -660,7 +660,7 @@
       (err ? '<div class="err">' + esc(err) + '</div>' : '') +
       '<label class="fld">كلمة السر<input id="lk" type="password" autocomplete="current-password"></label>' +
       '<button class="btn primary block" id="lbk">فتح</button>' +
-      '<button class="btn ghost block" id="lko">خروج ومسح البيانات</button>' +
+      '<button class="btn ghost block" id="lko">خروج · مسح البيانات</button>' +
       '</div></div>';
     var go1 = function () {
       var p = $('#lk').value;
