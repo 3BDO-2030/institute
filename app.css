@@ -180,3 +180,6 @@ input,select{min-height:46px}
 .item:first-child{border-top:0}
 .item:active{background:#eef3fa;border-color:var(--line)}
 .item .nm b{font-size:13px;line-height:1.45}
+
+/* شريط التعديل المنتظر على ملف الطالب */
+.pendstrip{background:#fff6e0;border:1px solid #f0d79a;color:#7a5a12;border-radius:10px;padding:9px 11px;font-size:12px;margin:2px 0 10px}

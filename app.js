@@ -522,7 +522,12 @@
     myItems().filter(function (it) { return it.state === 'pending'; }).forEach(function (it) {
       chain = chain.then(function () { return flushOne(it); });
     });
-    return chain.then(function () { S.flushing = false; return saveOutbox(); })
+    return chain.then(function () {
+      S.flushing = false;
+      /* اللي اتزامن بيتشال من الطابور، عشان ما يتراكمش على الجهاز */
+      S.outbox = S.outbox.filter(function (it) { return it.state !== 'done'; });
+      return saveOutbox();
+    })
       .then(function () { if (!isOff()) return syncAll(); })
       .catch(function () { S.flushing = false; });
   }
@@ -862,6 +867,16 @@
         $('#bk').onclick = function () { go('#/students/' + cohortKey); };
         return;
       }
+      /* تعديل محفوظ على الجهاز ولسه ما اتبعتش: نعرض قيمته ونقول إنها مستنية */
+      var pend = myItems().filter(function (it) {
+        return it.cohort === cohortKey && it.code === code && it.state === 'pending';
+      })[0];
+      if (pend) {
+        st = Object.assign({}, st, {
+          name: pend.data.name || st.name, phone: pend.data.phone || '', gov: pend.data.gov || '',
+          group: pend.data.group || '', type: pend.data.type || st.type, notes: pend.data.notes || ''
+        });
+      }
       var docRows = '';
       if (file && file.docs && file.docs.length) {
         docRows = file.docs.map(function (d) {
@@ -892,6 +907,7 @@
         '<div class="bar" style="margin-bottom:10px"><button class="btn primary" id="btnEdit">تعديل البيانات</button></div>' +
         '<div class="card">' +
         '<h2 style="font-size:15px;margin-bottom:8px">' + esc(st.name) + '</h2>' +
+        (pend ? '<div class="pendstrip">تعديل محفوظ على الجهاز — هيتبعت لما النت يرجع</div>' : '') +
         '<div class="bar"><span class="chip mono">' + esc(st.code) + '</span>' +
         (st.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>' : (st.verify ? '<span class="pill p-warn">' + esc(st.verify) + '</span>' : '')) +
         (isOff() ? '<span class="chip">أوفلاين</span>' : '') + '</div>' +
