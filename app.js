@@ -54,6 +54,13 @@
     return [r.name, r.phone, r.gov, r.group, r.notes, r.type]
       .map(function (x) { return String(x == null ? '' : x).replace(/\s+/g, ' ').trim(); }).join('|');
   }
+  var EDIT_FIELDS = ['name', 'phone', 'gov', 'group', 'type', 'notes'];
+  function val(x) { return String(x == null ? '' : x).replace(/\s+/g, ' ').trim(); }
+  /* الحقول اللي اتغيّرت فعلاً بين اللي المستخدم شافه واللي حفظه */
+  function changedFields(data, snap) {
+    if (!snap) return [];
+    return EDIT_FIELDS.filter(function (f) { return val(data && data[f]) !== val(snap[f]); });
+  }
   function wipeUser(owner, keepOutbox) {
     if (!owner) return Promise.resolve();
     return db().then(function (d) {
@@ -350,7 +357,7 @@
     pending: null, view: null,
     owner: '', lastOwner: '', outbox: [], flushing: false, locked: false, hiddenAt: 0,
     openedAt: Date.now(), copyCount: 0,
-    key: null, dkey: null, token: '', legacyToken: '', lockout: null, encErr: false
+    key: null, dkey: null, token: '', legacyToken: '', lockout: null, encErr: false, hideQueueCard: false
   };
 
   /* ===== 6. الدخول ===== */
@@ -543,12 +550,20 @@
   function logout(opts) {
     opts = opts || {};
     var me = S.owner;
-    var waiting = myItems().filter(function (it) { return it.state === 'pending' || it.state === 'conflict'; });
+    /* أي بند لسه محتاج إرسال أو قرار بيوقف الخروج — مش «المستني» بس.
+       البند المرفوض بيتشال مع بيانات الحساب، فلو مش هنقول للمستخدم، يبقى بنضيّع شغله. */
+    var waiting = activeItems();
     if (waiting.length && !opts.mode) {
+      var pend = waiting.filter(function (it) { return it.state === 'pending' || it.state === 'sending'; }).length;
+      var rest = waiting.length - pend;
       showModal('عندك ' + waiting.length + ' تعديل لسه ما اتزامن',
-        '<p class="muted">لو خرجت دلوقتي، التعديلات دي مش هتتبعت للسيرفر.</p>',
+        '<p class="muted">' +
+        (pend ? pend + ' مستني المزامنة' : '') + (pend && rest ? ' · ' : '') +
+        (rest ? rest + ' محتاج قرار منك (تعارض أو مرفوض)' : '') +
+        '</p><p class="muted">لو خرجت دلوقتي، التعديلات دي مش هتتبعت للسيرفر ومش هتلاقيها تاني.</p>',
         [
-          { label: 'زامن دلوقتي', primary: true, run: function () { if (isOff()) { toast('محتاج نت للمزامنة', true); } else { flushOutbox().then(function () { if (!pendingCount()) logout({ mode: 'keep' }); }); } } },
+          { label: 'زامن دلوقتي', primary: true, run: function () { if (isOff()) { toast('محتاج نت للمزامنة', true); } else { flushOutbox().then(function () { if (!activeCount()) logout({ mode: 'keep' }); else { render(); toast('فيه بنود محتاجة قرارك قبل الخروج', true); } }); } } },
+          { label: 'صدّرها في ملف', run: function () { if (exportQueue()) { toast('اتنزل الملف — احتفظ بيه'); setTimeout(function () { logout({}); }, 700); } } },
           { label: 'احتفظ بيها على الجهاز', run: function () { logout({ mode: 'keep' }); } },
           { label: 'امسحها واخرج', run: function () { logout({ mode: 'discard' }); } }
         ]);
@@ -691,11 +706,15 @@
      يزرع بند، بس مش يقدر يعمل ختم صالح، فالبند المزوّر بيترفض ومبيتبعتش.
      السجل نفسه لسه متشفّر بمفتاح الجهاز، عشان التصدير وقت القفل يشتغل. */
   function itemCore(it) {
-    return JSON.stringify({
+    var o = {
       k: it.kind || '', o: it.owner || '', c: it.cohort || '', cd: it.code || '',
       dc: it.docCode || '', r: it.received == null ? null : !!it.received, s: it.session || '',
       b: it.base == null ? null : it.base, d: it.data || null, rc: it.records || null
-    });
+    };
+    /* الصورة اللي المستخدم شافها وقت الفتح. بتتختم بس لو موجودة، عشان بنود
+       الطابور القديمة (قبل الترقية) تفضل ختمها صالح. */
+    if (it.snapshot) { o.sn = it.snapshot; }
+    return JSON.stringify(o);
   }
   function sealItem(it) {
     if (!S.key) return Promise.resolve(it);
@@ -721,18 +740,35 @@
   }
   function myItems() { return (S.outbox || []).filter(function (it) { return it.owner === S.owner; }); }
   function isWaiting(it) { return it.state === 'pending' || it.state === 'sending'; }
+  /* كل بند لسه محتاج قرار أو إرسال — أي حالة غير «خلص» بتتحسب */
+  function activeItems() { return myItems().filter(function (it) { return it.state !== 'done'; }); }
+  function activeCount() { return activeItems().length; }
   function pendingCount() { return myItems().filter(isWaiting).length; }
   function conflictItems() { return myItems().filter(function (it) { return it.state === 'conflict'; }); }
   function blockedItems() { return myItems().filter(function (it) { return it.state === 'blocked'; }); }
   function unverifiedItems() { return myItems().filter(function (it) { return it.state === 'unverified'; }); }
 
-  function queueEdit(cohort, code, base, data, label) {
+  /* تعديل طالب: البند بيحمل اللي المستخدم شافه وقت الفتح (snapshot) واللي حفظه،
+     والمقارنة بتحصل حقل بحقل وقت الإرسال — فاتنين عدّلوا حقلين مختلفين مبيتصادموش.
+     ولو نفس الطالب اتعدّل تاني قبل ما يتبعت، البند بيتحدّث بدل ما يتكرر. */
+  function queueEdit(cohort, code, data, snapshot, label) {
+    var prev = myItems().filter(function (x) {
+      return x.kind === 'update' && x.cohort === cohort && x.code === code &&
+        (x.state === 'pending' || x.state === 'sending');
+    })[0];
+    if (prev) {
+      prev.data = data; prev.label = label; prev.at = Date.now();
+      return sealItem(prev).then(function () { return saveItem(prev); }).then(saveOutbox).then(function () {
+        if (!isOff() && S.token && !lockedNow()) return flushOutbox();
+      });
+    }
     var it = {
       opId: uid(), owner: S.owner, kind: 'update', cohort: cohort, code: code,
-      base: base, data: data, label: label, at: Date.now(), state: 'pending', msg: ''
+      base: snapshot ? fingerprint(snapshot) : '', data: data,
+      snapshot: snapshot || null, label: label, at: Date.now(), state: 'pending', msg: ''
     };
     S.outbox.push(it);
-    return sealItem(it).then(saveOutbox).then(function () {
+    return sealItem(it).then(function () { return saveItem(it); }).then(saveOutbox).then(function () {
       if (!isOff() && S.token && !lockedNow()) return flushOutbox();
     });
   }
@@ -742,9 +778,27 @@
   function isTemp(code) { return String(code || '').indexOf('NEW-') === 0; }
 
   function queueOp(kind, obj) {
+    /* الحضور: سجل واحد لكل محاضرة على الجهاز. حفظين قبل الإرسال بيتحولوا لبند
+       واحد، عشان البند التاني ما يتصادمش مع اللي قبله من نفس الجهاز. */
+    if (kind === 'att') {
+      var prev = myItems().filter(function (x) {
+        return x.kind === 'att' && x.cohort === obj.cohort && x.session === obj.session &&
+          (x.state === 'pending' || x.state === 'sending');
+      })[0];
+      if (prev) {
+        var map = {};
+        (prev.records || []).forEach(function (r) { map[r.code] = r; });
+        (obj.records || []).forEach(function (r) { map[r.code] = r; });
+        prev.records = Object.keys(map).map(function (c) { return map[c]; });
+        prev.label = obj.label; prev.at = Date.now();
+        return sealItem(prev).then(function () { return saveItem(prev); }).then(saveOutbox).then(function () {
+          if (!isOff() && S.token && !lockedNow()) return flushOutbox();
+        });
+      }
+    }
     var it = Object.assign({ opId: uid(), owner: S.owner, kind: kind, at: Date.now(), state: 'pending', msg: '' }, obj);
     S.outbox.push(it);
-    return sealItem(it).then(saveOutbox).then(function () {
+    return sealItem(it).then(function () { return saveItem(it); }).then(saveOutbox).then(function () {
       if (!isOff() && S.token && !lockedNow()) return flushOutbox();
     });
   }
@@ -831,9 +885,10 @@
   function netErr(it) {
     return function (e) {
       var m = String((e && e.message) || '');
-      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
+      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return saveItem(it); }
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return saveItem(it); }
       it.state = 'blocked'; it.msg = m || 'مرفوض من السيرفر';
+      return saveItem(it);
     };
   }
 
@@ -858,6 +913,21 @@
     }).catch(netErr(it));
   }
 
+  function sendUpdate(it, cur, payload) {
+    /* الأساس بيتبعت دايماً، ومتحسوب من الصف اللي اتقرأ في نفس اللحظة — مفيش
+       إرسال بأساس فاضي، لأن ده بيلغي فحص السيرفر من غير ما حد ياخد باله. */
+    return apiWrite('apiSyncUpdate', [it.cohort, it.code, fingerprint(cur), payload], undefined, it.opId).then(function (r) {
+      if (r && r.conflict) {
+        it.state = 'conflict'; it.conflicts = null;
+        it.server = sanitizeRow(r.current || {});
+        it.msg = 'حد تاني عدّل الطالب ده';
+        return saveItem(it);
+      }
+      if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || ['مرفوض']).join(' · '); return saveItem(it); }
+      it.state = 'done';
+    });
+  }
+
   function flushOne(it) {
     if (it.kind === 'create') return flushCreate(it);
     if (it.kind === 'delete') return flushSimple(it, function () { return apiWrite('deleteStudent', [it.cohort, it.code], undefined, it.opId); });
@@ -865,27 +935,34 @@
     if (it.kind === 'att') return flushAtt(it);
     if (it.kind !== 'update') return Promise.resolve();
     return apiRead('getStudentFile', [it.cohort, it.code]).then(function (f) {
-      if (!f || !f.student) { it.state = 'blocked'; it.msg = 'الطالب مش موجود على السيرفر'; return; }
+      if (!f || !f.student) { it.state = 'blocked'; it.msg = 'الطالب مش موجود على السيرفر'; return saveItem(it); }
       var cur = sanitizeRow(f.student);
-      if (it.base && fingerprint(cur) !== it.base) {
-        it.state = 'conflict'; it.server = cur;
-        it.msg = 'حد تاني عدّل الطالب ده بعد ما فتحته';
-        return;
+      var snap = it.snapshot || null;
+      if (!snap) {
+        /* بند قديم أو طالب لسه ما اتاخدش كوده: مقارنة الصف كله زي الأول */
+        if (it.base && fingerprint(cur) !== it.base) {
+          it.state = 'conflict'; it.server = cur; it.conflicts = null;
+          it.msg = 'حد تاني عدّل الطالب ده بعد ما فتحته';
+          return saveItem(it);
+        }
+        return sendUpdate(it, cur, it.data);
       }
-      return apiWrite('apiSyncUpdate', [it.cohort, it.code, it.base, it.data], undefined, it.opId).then(function (r) {
-        if (r && r.conflict) { it.state = 'conflict'; it.server = sanitizeRow(r.current || {}); it.msg = 'حد تاني عدّل الطالب ده'; return; }
-        if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || ['مرفوض']).join(' · '); return; }
-        it.state = 'done';
+      var changed = changedFields(it.data, snap);
+      var conf = [];
+      changed.forEach(function (x) {
+        if (val(cur[x]) !== val(snap[x])) conf.push({ f: x, mine: val(it.data[x]), theirs: val(cur[x]) });
       });
-    }).catch(function (e) {
-      var m = String((e && e.message) || '');
-      /* الجلسة خلصت أو الشبكة وقعت: يفضل في الطابور ونعيد المحاولة */
-      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      /* السيرفر ردّ برفض (صلاحيات/تحقق): إعادة المحاولة مش هتنفع — بنوقفها ونعرض السبب */
-      it.state = 'blocked';
-      it.msg = m || 'مرفوض من السيرفر';
-    });
+      if (conf.length) {
+        it.state = 'conflict'; it.conflicts = conf; it.server = cur;
+        it.msg = 'حد تاني عدّل ' + conf.map(function (c) { return fieldAr(c.f); }).join(' و') + ' بعد ما فتحت الملف';
+        return saveItem(it);
+      }
+      var payload = {};
+      EDIT_FIELDS.forEach(function (x) {
+        payload[x] = changed.indexOf(x) >= 0 ? val(it.data[x]) : val(cur[x]);
+      });
+      return sendUpdate(it, cur, payload);
+    }).catch(netErr(it));
   }
 
   /* ===== 7c-2. تصدير الطابور واسترجاعه =====
@@ -1218,57 +1295,189 @@
     $('#oback').onclick = function () { S.pending = null; go('#/login'); };
   }
 
+  /* ===== بطاقة الطابور =====
+     كل بند بيتعرض حسب نوعه وبأي شكل بيانات. مفيش بند — تالف، ناقص الحقول، أو من
+     نسخة قديمة — يقدر يوقف الشاشة: الحقول الغايبة بتظهر فاضية، والبند اللي مش
+     مفهوم بيتعرض كبند تالف مع قرار للمستخدم. */
+  var FIELD_AR = { name: 'الاسم', phone: 'تليفون ولي الأمر', gov: 'المحافظة', group: 'الجروب', type: 'نوع الطالب', notes: 'ملاحظات' };
+  function fieldAr(f) { return FIELD_AR[f] || String(f == null ? '' : f); }
+  function kindAr(it) {
+    var k = (it && it.kind) || '';
+    return k === 'create' ? 'طالب جديد' : k === 'delete' ? 'حذف طالب'
+      : k === 'doc' ? 'مستند' : k === 'att' ? 'حضور' : k === 'update' ? 'تعديل بيانات' : 'بند';
+  }
+  function itTitle(it) {
+    it = it || {};
+    var t = it.label ? String(it.label) : '';
+    if (!t) t = kindAr(it) + (it.code ? ' — ' + it.code : (it.session ? ' — ' + it.session : ''));
+    return t;
+  }
+  function ageNote(it) {
+    it = it || {};
+    var days = Math.floor((Date.now() - (it.at || Date.now())) / 86400000);
+    var bits = [];
+    if (it.attempts) bits.push('محاولة ' + it.attempts);
+    if (days >= 1) bits.push('من ' + days + ' يوم');
+    return bits.join(' · ');
+  }
+  /* سطور التعارض: نص عادي (بيتعمله escape وقت العرض) */
+  function conflictLines(it) {
+    it = it || {};
+    var out = [];
+    if (it.conflicts && it.conflicts.length) {
+      it.conflicts.forEach(function (c) {
+        out.push(fieldAr(c.f) + ' — انت: ' + (c.mine || '—') + ' · السيرفر: ' + (c.theirs || '—'));
+      });
+      return out;
+    }
+    if (it.kind === 'att' && it.server && typeof it.server === 'object' && ('was' in it.server || 'now' in it.server)) {
+      out.push((it.server.name || it.server.code || '') + ' — انت: ' + (it.server.was || '—') + ' · السيرفر: ' + (it.server.now || '—'));
+      return out;
+    }
+    if (it.data && it.server && typeof it.server === 'object') {
+      ['name', 'phone', 'gov', 'group', 'type', 'notes'].forEach(function (f) {
+        var mine = it.data[f], theirs = it.server[f];
+        if (mine != null && theirs != null && String(mine) !== String(theirs)) {
+          out.push(fieldAr(f) + ' — انت: ' + (mine || '—') + ' · السيرفر: ' + (theirs || '—'));
+        }
+      });
+    }
+    if (!out.length) out.push('حد تاني عدّل نفس السجل قبل ما تعدّله');
+    return out;
+  }
+  function qBtns(acts) {
+    if (!acts || !acts.length) return '';
+    return '<div class="bar" style="margin-top:8px">' + acts.map(function (a) {
+      return '<button class="mini" data-act="' + esc(a.act) + '" data-op="' + esc(a.op || '') + '">' + esc(a.label) + '</button>';
+    }).join('') + '</div>';
+  }
+  function qItem(it, pill, cls, lines, acts) {
+    var body = (lines || []).filter(function (l) { return !!l; }).map(function (l) {
+      return '<div class="muted">' + esc(l) + '</div>';
+    }).join('');
+    return '<div class="docrow" style="display:block">' +
+      '<div><b>' + esc(itTitle(it)) + '</b> <span class="pill ' + cls + '">' + esc(pill) + '</span></div>' +
+      body + qBtns(acts) + '</div>';
+  }
   function pendingCard() {
-    var pend = myItems().filter(isWaiting);
-    var conf = conflictItems();
-    var blk = blockedItems();
-    var unv = unverifiedItems();
-    if (!pend.length && !conf.length && !blk.length && !unv.length) return '';
+    if (S.hideQueueCard) return '';
+    var mine = activeItems();
+    if (!mine.length) return '';
+    var pend = mine.filter(isWaiting);
+    var conf = mine.filter(function (it) { return it.state === 'conflict'; });
+    var blk = mine.filter(function (it) { return it.state === 'blocked' || it.state === 'stuck'; });
+    var unv = mine.filter(function (it) { return it.state === 'unverified'; });
+    var dmg = mine.filter(function (it) { return it.state === 'damaged'; });
     var out = '<div class="card"><h2>مستني المزامنة</h2>';
     if (pend.length) {
       out += '<div class="strip">التعديل محفوظ على الجهاز وهيتبعت أول ما الاتصال يرجع.</div>' +
         '<div class="muted">' + pend.length + ' تعديل مستني المزامنة.</div>' +
         pend.map(function (it) {
-          return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-warn">مستني</span></div>';
+          return qItem(it, 'مستني', 'p-warn', [ageNote(it)], []);
         }).join('') +
-        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>' +
-        '<button class="btn" id="btnExp" style="margin-top:10px">صدّر التعديلات (ملف)</button>';
+        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>';
     }
     if (conf.length) {
-      out += '<h3 style="color:var(--bad)">تعارض — حد تاني عدّل نفس الطالب</h3>' +
+      out += '<h3 style="color:var(--bad)">تعارض — حد تاني عدّل نفس السجل</h3>' +
         conf.map(function (it) {
-          var sv = it.server || {};
-          return '<div class="docrow" style="display:block">' +
-            '<div><b>' + esc(it.label || it.code) + '</b></div>' +
-            '<div class="muted">اللي انت عدّلته: ' + esc([it.data.name, it.data.phone, it.data.gov, it.data.group].filter(Boolean).join(' · ')) + '</div>' +
-            '<div class="muted">اللي على السيرفر: ' + esc([sv.name, sv.phone, sv.gov, sv.group].filter(Boolean).join(' · ')) + '</div>' +
-            '<div class="bar" style="margin-top:8px">' +
-            '<button class="mini" data-take="' + esc(it.opId) + '">استخدم نسختي</button>' +
-            '<button class="mini" data-drop="' + esc(it.opId) + '">سيب نسخة السيرفر</button>' +
-            '</div></div>';
+          return qItem(it, 'تعارض', 'p-bad', conflictLines(it), [
+            { act: 'take', op: it.opId, label: 'استخدم نسختي' },
+            { act: 'drop', op: it.opId, label: 'سيب نسخة السيرفر' }
+          ]);
+        }).join('');
+    }
+    if (blk.length) {
+      out += '<h3 style="color:var(--bad)">مرفوض من السيرفر</h3>' +
+        blk.map(function (it) {
+          return qItem(it, 'مرفوض', 'p-bad', [it.msg || 'مرفوض'], [
+            { act: 'retry', op: it.opId, label: 'أعد المحاولة' },
+            { act: 'drop', op: it.opId, label: 'امسح البند' }
+          ]);
         }).join('');
     }
     if (unv.length) {
       out += '<h3 style="color:var(--bad)">بند مش موثّق — مش هيتبعت</h3>' +
         '<div class="muted">البند ده اتكتب في الطابور من برّه التطبيق، أو بكلمة سر تانية. لو انت اللي عملته، وثّقه وابعته.</div>' +
         unv.map(function (it) {
-          return '<div class="docrow" style="display:block">' +
-            '<div><b>' + esc(it.label || it.code) + '</b></div>' +
-            '<div class="muted">' + esc(it.msg || '') + '</div>' +
-            '<div class="bar" style="margin-top:8px">' +
-            '<button class="mini" data-vouch="' + esc(it.opId) + '">وثّق وابعت</button>' +
-            '<button class="mini" data-vdrop="' + esc(it.opId) + '">امسح البند</button>' +
-            '</div></div>';
+          return qItem(it, 'مش موثّق', 'p-bad', [it.msg || ''], [
+            { act: 'vouch', op: it.opId, label: 'وثّق وابعت' },
+            { act: 'drop', op: it.opId, label: 'امسح البند' }
+          ]);
         }).join('');
     }
-    if (blk.length) {
-      out += '<h3 style="color:var(--bad)">اترفض على السيرفر</h3>' +
-        blk.map(function (it) {
-          return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-bad">' + esc(it.msg || 'مرفوض') + '</span></div>';
+    if (dmg.length) {
+      out += '<h3 style="color:var(--bad)">بنود تالفة — مش مقروءة</h3>' +
+        dmg.map(function (it) {
+          return qItem(it, 'تالف', 'p-bad', ['البند ده اتخزن بشكل تالف ومش ممكن يتقرأ. امسحه عشان مايفضلش عالق.'], [
+            { act: 'drop', op: it.opId, label: 'امسح البند' }
+          ]);
         }).join('');
     }
+    out += '<button class="btn" id="btnExp" style="margin-top:10px">صدّر التعديلات (ملف)</button>';
     return out + '</div>';
   }
+
+  /* ===== قرارات الطابور =====
+     تفويض واحد على مستوى الصفحة: بيشتغل مع أي إعادة رسم، ومفيش زرار بند بيضيع
+     لو الشاشة اترسمت تاني. ومفيش بند بيتشال من غير قرار صريح من المستخدم. */
+  function findItem(id) {
+    var l = (S.outbox || []).filter(function (x) { return x.opId === id; });
+    return l.length ? l[0] : null;
+  }
+  function saveItem(it) { return saveOutbox(); }   /* شكل التخزين بيتغيّر في خطوة جاية */
+  function dropItem(it) {
+    S.outbox = (S.outbox || []).filter(function (x) { return x.opId !== it.opId; });
+    return saveOutbox().then(function () { render(); });
+  }
+  function confirmDrop(it) {
+    showModal('مسح البند من الطابور',
+      '<p>' + esc(itTitle(it)) + '</p>' +
+      '<p class="muted">البند ده هيتشال من الجهاز ومش هيتبعت للسيرفر.</p>',
+      [{ label: 'رجوع', run: function () { } },
+       { label: 'امسح البند', primary: true, run: function () { dropItem(it).then(function () { toast('اتمسح البند'); }); } }]);
+  }
+  function resolveTake(it) {
+    if (it.conflicts && it.conflicts.length) {
+      /* نسختي في الحقول اللي اختلفت بس — والباقي بيفضل زي ما هو على السيرفر */
+      it.base = it.base || {};
+      it.fields = it.fields || {};
+      it.conflicts.forEach(function (c) { it.base[c.f] = c.theirs; it.fields[c.f] = c.mine; });
+      it.conflicts = null;
+    } else if (it.kind === 'att' && it.server && it.server.code) {
+      it.base = (it.base && typeof it.base === 'object') ? it.base : {};
+      it.base[it.server.code] = it.server.now;
+    } else if (it.server && typeof it.server === 'object') {
+      it.base = fingerprint(it.server);      /* بند قديم: الأساس بقى نسخة السيرفر */
+    }
+    it.state = 'pending'; it.server = null; it.msg = ''; it.attempts = 0; it.nextTry = 0;
+    /* الختم بيتحسب على محتوى البند: أي تغيير في الأساس أو البيانات لازم يتختم تاني */
+    return sealItem(it).then(function () { return saveItem(it); }).then(saveOutbox)
+      .then(function () { render(); return flushOutbox(); });
+  }
+  function actOnQueue(act, opId) {
+    if (act === 'export') { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); return; }
+    var it = findItem(opId);
+    if (!it) { render(); return; }
+    if (act === 'drop') { confirmDrop(it); return; }
+    if (act === 'retry') {
+      it.state = 'pending'; it.msg = ''; it.attempts = 0; it.nextTry = 0;
+      saveItem(it).then(saveOutbox).then(function () { render(); return flushOutbox(); });
+      return;
+    }
+    if (act === 'vouch') {
+      it.state = 'pending'; it.msg = '';
+      saveItem(it).then(saveOutbox).then(function () { render(); return flushOutbox(); });
+      return;
+    }
+    if (act === 'take') { resolveTake(it); return; }
+  }
+  document.addEventListener('click', function (e) {
+    var t = e.target;
+    var b = t && t.closest ? t.closest('[data-act]') : null;
+    if (!b) return;
+    e.preventDefault();
+    actOnQueue(b.getAttribute('data-act'), b.getAttribute('data-op'));
+  });
 
   function viewHome() {
     hdr(S.session ? (S.session.name || 'الرئيسية') : 'الرئيسية');
@@ -1309,43 +1518,8 @@
     $('#btnSync').onclick = function () { syncAll().then(function () { return flushOutbox(); }); };
     var bf = $('#btnFlush');
     if (bf) bf.onclick = function () { flushOutbox(); };
-    var be = $('#btnExp');
-    if (be) be.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
     var bi = $('#btnImp');
     if (bi) bi.onclick = pickQueueFile;
-    Array.prototype.forEach.call(document.querySelectorAll('[data-take]'), function (b) {
-      b.onclick = function () {
-        var id = b.getAttribute('data-take');
-        var it = myItems().filter(function (x) { return x.opId === id; })[0];
-        if (!it) return;
-        it.base = fingerprint(it.server || {});      /* الأساس بقى نسخة السيرفر */
-        it.state = 'pending'; it.server = null; it.msg = '';
-        sealItem(it).then(saveOutbox).then(function () { flushOutbox(); });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('[data-vouch]'), function (b) {
-      b.onclick = function () {
-        var id = b.getAttribute('data-vouch');
-        var it = myItems().filter(function (x) { return x.opId === id; })[0];
-        if (!it) return;
-        it.state = 'pending'; it.msg = '';
-        sealItem(it).then(saveOutbox).then(function () { flushOutbox(); render(); });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('[data-vdrop]'), function (b) {
-      b.onclick = function () {
-        var id = b.getAttribute('data-vdrop');
-        S.outbox = S.outbox.filter(function (x) { return x.opId !== id; });
-        saveOutbox().then(function () { render(); });
-      };
-    });
-    Array.prototype.forEach.call(document.querySelectorAll('[data-drop]'), function (b) {
-      b.onclick = function () {
-        var id = b.getAttribute('data-drop');
-        S.outbox = S.outbox.filter(function (x) { return x.opId !== id; });
-        saveOutbox().then(function () { render(); });
-      };
-    });
     $('#btnLock').onclick = function () { lockNow('اتقفل'); };
     $('#btnOut').onclick = function () { logout({}); };
   }
@@ -1710,11 +1884,11 @@
         $('#bk').onclick = function () { go('#/students/' + cohortKey); };
         return;
       }
-      editForm(cohortKey, code, row, fingerprint(row));
+      editForm(cohortKey, code, row, row);
     });
   }
 
-  function editForm(cohortKey, code, row, base) {
+  function editForm(cohortKey, code, row, snap) {
       $('#app').innerHTML = '' +
         '<button class="back" id="bk">‹ رجوع</button>' +
         '<div class="card">' +
@@ -1738,14 +1912,33 @@
         };
         if (!d.name) { toast('الاسم مطلوب', true); return; }
         var label = d.name + ' — ' + code;
-        queueEdit(cohortKey, code, base, d, label).then(function () {
+        queueEdit(cohortKey, code, d, (snap && typeof snap === 'object') ? snap : null, label).then(function () {
           toast('اتحفظ — ' + (isOff() ? 'هيتزامن لما النت يرجع' : 'بيتبعت للسيرفر'));
           go('#/student/' + cohortKey + '/' + encodeURIComponent(code));
         });
       };
   }
 
+  /* حارس العرض: أي خطأ في رسم أي شاشة ميفضلش يحبس التطبيق.
+     المستخدم لازم يقدر يوصل للرئيسية ويصدّر طابوره في كل الأحوال. */
+  function safeScreen(e) {
+    var msg = String((e && e.message) || e || '');
+    $('#app').innerHTML = '<div class="login"><div class="card">' +
+      '<h2>حصل خطأ في العرض</h2>' +
+      '<p class="muted">الشاشة اللي طلبتها مش قادرة تتعرض. التعديلات المحفوظة على الجهاز زي ما هي.</p>' +
+      '<div class="err">' + esc(msg) + '</div>' +
+      '<button class="btn primary block" id="sfHome">افتح الرئيسية من غير بطاقة الطابور</button>' +
+      '<button class="btn block" id="sfExp">صدّر التعديلات (ملف)</button>' +
+      '</div></div>';
+    var h = $('#sfHome');
+    if (h) h.onclick = function () { S.hideQueueCard = true; go('#/home'); };
+    var x = $('#sfExp');
+    if (x) x.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
+  }
   function render() {
+    try { paint(); } catch (e) { try { safeScreen(e); } catch (e2) { } }
+  }
+  function paint() {
     netBar();
     document.body.classList.toggle('nocopy', dataScreen());
     if (S.session && lockedNow()) return viewLock();
