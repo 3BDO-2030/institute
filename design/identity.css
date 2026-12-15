@@ -1,0 +1,48 @@
+/* ===== هوية المعهد — طبقة التصميم =====
+   تحمَّل بعد app.css. لا تلمس أوراق الطباعة ولا منع النسخ ولا التوست. */
+@font-face{font-family:"Amiri";font-style:normal;font-weight:700;font-display:swap;
+  src:url("fonts/amiri-arabic-700.woff2") format("woff2")}
+:root{
+  --i-navy900:#0E2340;--i-navy:#1B3B63;--i-navy100:#E8EEF6;
+  --i-ink:#16202E;--i-muted:#55616F;--i-line:#DFE5EC;--i-line2:#78859A;--i-canvas:#F4F6F9;
+  --i-teal:#0F6E6E;--i-teal50:#E6F2F1;--i-amber:#8A5A00;--i-amber50:#FDF3DC;
+  --i-red:#9B2C2C;--i-red50:#FBEAEA;--i-disp:"Amiri","NotoUI",serif;
+}
+.hdr h1{font-family:var(--i-disp);font-size:17px;line-height:26px;letter-spacing:0}
+h2{font-family:var(--i-disp);font-size:15px;line-height:26px}
+h3{font-family:var(--i-disp);font-size:14px;line-height:24px}
+
+/* ===== قائمة الطلبة ===== */
+.list{background:#fff;border:1px solid var(--i-line);border-radius:12px;overflow:hidden;gap:0}
+.item{min-height:54px;padding:9px 14px;border:0;border-top:1px solid var(--i-line);border-radius:0;
+  box-shadow:none;background:#fff}
+.item:first-child{border-top:0}
+.item .nm b{font-size:15px;line-height:26px;font-weight:600;color:var(--i-ink)}
+.item .nm span{font-size:12.5px;line-height:20px;color:var(--i-muted);letter-spacing:.2px}
+.item .go{font-size:18px;color:var(--i-line2)}
+.item:active{background:var(--i-navy100)}
+.pill{font-size:12px;line-height:20px;padding:2px 10px;border-radius:999px;font-weight:600}
+.pill.p-ok{background:var(--i-teal50);color:var(--i-teal)}
+.pill.p-warn{background:var(--i-amber50);color:var(--i-amber)}
+.pill.p-bad{background:var(--i-red50);color:var(--i-red)}
+.pill.p-off{background:var(--i-navy100);color:var(--i-muted)}
+
+/* ===== سجل الحضور ===== */
+.attrow{min-height:60px;padding:9px 14px;border-top:1px solid var(--i-line);gap:10px}
+.attrow:first-child{border-top:0}
+.attrow .nm b{font-size:15px;line-height:24px}
+.attrow .nm span{font-size:12.5px;line-height:20px;color:var(--i-muted)}
+.attbtns{gap:6px}
+.attb{min-height:44px;min-width:62px;font-size:13px;padding:8px 10px;border-radius:8px;
+  border:1px solid var(--i-line);color:var(--i-muted);background:#fff}
+.attb.on{color:#fff;font-weight:600}
+.attb.on[data-st="حاضر"]{background:var(--i-teal);border-color:var(--i-teal)}
+.attb.on[data-st="متأخر"]{background:var(--i-amber);border-color:var(--i-amber)}
+.attb.on[data-st="غايب"]{background:var(--i-red);border-color:var(--i-red)}
+
+@media (min-width:1024px){
+  .wrap{max-width:1200px;padding:18px 24px 24px}
+  .hdr-in{max-width:1200px}
+  .item{min-height:56px}
+  .attrow{min-height:62px}
+}
