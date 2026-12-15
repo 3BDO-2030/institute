@@ -1198,8 +1198,14 @@
     var go1 = function () {
       var p = $('#lk').value;
       if (!p) { toast('اكتب كلمة السر', true); return; }
-      $('#lbk').disabled = true;
-      unlock(p).catch(function (e) { $('#lbk').disabled = false; viewLock(e.message); });
+      /* الفتح بياخد وقت (استخراج المفتاح من كلمة السر) — الزرار لازم يبان شغال،
+         مش يبهت ويسكت. الشاشة نفسها ما بتتجمّدش، بس الصمت بيبان كأنه عطل. */
+      var b = $('#lbk');
+      b.disabled = true; b.textContent = 'بيفتح…'; b.setAttribute('aria-busy', 'true');
+      unlock(p).catch(function (e) {
+        b.disabled = false; b.textContent = 'فتح'; b.removeAttribute('aria-busy');
+        viewLock(e.message);
+      });
     };
     $('#lbk').onclick = go1;
     $('#lk').onkeydown = function (e) { if (e.key === 'Enter') go1(); };
