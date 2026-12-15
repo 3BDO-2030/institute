@@ -1,3 +1,4 @@
+@font-face{font-family:"NotoUI";src:url("font-ar.woff") format("woff");font-weight:400 700;font-display:swap;unicode-range:U+0600-06FF,U+0750-077F,U+FB50-FDFF,U+FE70-FEFF}
 /* نظام المعهد — نسخة الأوفلاين. نفس لغة تصميم النظام الأصلي. */
 :root{
   --navy:#1a3359;--navy2:#22406b;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;
@@ -9,7 +10,7 @@
 html,body{margin:0;padding:0}
 body{
   background:var(--bg);color:var(--ink);line-height:1.7;font-size:15px;
-  font-family:"Segoe UI","Noto Naskh Arabic","Noto Sans Arabic",Tahoma,Arial,sans-serif;
+  font-family:"NotoUI","Segoe UI","Noto Naskh Arabic","Noto Sans Arabic",Tahoma,Arial,sans-serif;
   -webkit-font-smoothing:antialiased;padding-bottom:env(safe-area-inset-bottom)
 }
 h1,h2,h3,p{margin:0}
@@ -162,3 +163,13 @@ h2{font-size:13.5px}
 .cohort button .coh-t{text-align:right}
 .cohort button .coh-n{font-size:26px;font-weight:800;color:var(--navy);min-width:70px;text-align:center}
 .actions .btn{background:#fff;color:var(--navy);font-weight:700}
+
+/* لمس أسهل على الموبايل، نفس الكثافة */
+.btn{min-height:46px}
+.linkbtn{min-height:44px;padding:8px 6px}
+.item{min-height:56px}
+.cohort button{min-height:76px}
+.search{min-height:48px}
+input,select{min-height:46px}
+.fld input{min-height:48px}
+.pill{padding:3px 10px;font-size:11px}
