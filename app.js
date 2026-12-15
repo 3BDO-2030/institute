@@ -253,8 +253,8 @@
     });
   }
 
-  function postCall(fn, token, args, deadlineMs) {
-    var opId = uid();
+  function postCall(fn, token, args, deadlineMs, opId) {
+    opId = opId || uid();
     var body = JSON.stringify({ fn: fn, token: token || '', args: args || [], opId: opId });
     return fetch(API_BASE + '?p=api', {
       method: 'POST',
@@ -322,8 +322,8 @@
 
   /* أوفلاين = مفيش نت من الجهاز، أو آخر محاولة اتصال فشلت */
   function isOff() { return !navigator.onLine || !!S.netFail; }
-  function apiWrite(fn, args, token) {
-    return postCall(fn, token === undefined ? (S.token || '') : token, args || []).then(unwrap);
+  function apiWrite(fn, args, token, opId) {
+    return postCall(fn, token === undefined ? (S.token || '') : token, args || [], 0, opId).then(unwrap);
   }
 
   /* ===== 5. الحالة ===== */
@@ -362,7 +362,10 @@
     });
   }
   function makeVerifier(user, pass) {
-    var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+    /* نفس المستخدم = نفس الملح، عشان كلمة السر ما اتغيرتش يبقى المفتاح ما اتغيرش
+       والطابور اللي على الجهاز يفضل موثّق. الملح بيتغير مع تغيير كلمة السر. */
+    var keep = (S.verifier && S.verifier.user === user && S.verifier.salt) ? S.verifier.salt : '';
+    var salt = keep || b64(crypto.getRandomValues(new Uint8Array(16)));
     return derive2(pass, salt, PBKDF2_ITER).then(function (d) {
       return { v: { user: user, salt: salt, hash: d.hash, iter: PBKDF2_ITER, at: Date.now() }, key: d.key };
     });
@@ -664,18 +667,55 @@
     return kvGet(ck('outbox')).then(function (r) { S.outbox = r ? (r.v || []) : []; return S.outbox; });
   }
   function saveOutbox() { return kvPut(ck('outbox'), S.outbox); }
+
+  /* ===== 7b-2. ختم بنود الطابور =====
+     كل بند بيتختم بمفتاح كلمة السر (مش مفتاح الجهاز): AES-GCM على بصمة البند.
+     أي حد يقدر يكتب في IndexedDB — سكربت من نفس الأصل أو حد على الجهاز — يقدر
+     يزرع بند، بس مش يقدر يعمل ختم صالح، فالبند المزوّر بيترفض ومبيتبعتش.
+     السجل نفسه لسه متشفّر بمفتاح الجهاز، عشان التصدير وقت القفل يشتغل. */
+  function itemCore(it) {
+    return JSON.stringify({
+      k: it.kind || '', o: it.owner || '', c: it.cohort || '', cd: it.code || '',
+      dc: it.docCode || '', r: it.received == null ? null : !!it.received, s: it.session || '',
+      b: it.base == null ? null : it.base, d: it.data || null, rc: it.records || null
+    });
+  }
+  function sealItem(it) {
+    if (!S.key) return Promise.resolve(it);
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var aad = new TextEncoder().encode('op|' + it.opId);
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(itemCore(it))).then(function (h) {
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, S.key, h);
+    }).then(function (ct) {
+      it.sig = b64(iv) + '.' + b64(ct);
+      return it;
+    }).catch(function () { it.sig = ''; return it; });
+  }
+  function sealOk(it) {
+    if (!S.key) return Promise.resolve(true);          /* مقفول: مش بنرفض ومش بنبعت */
+    var p = String(it.sig || '').split('.');
+    if (p.length !== 2 || !p[0] || !p[1]) return Promise.resolve(false);
+    var aad = new TextEncoder().encode('op|' + it.opId);
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(itemCore(it))).then(function (h) {
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(p[0]), additionalData: aad }, S.key, unb64(p[1]))
+        .then(function (pt) { return b64(pt) === b64(h); })
+        .catch(function () { return false; });
+    }).catch(function () { return false; });
+  }
   function myItems() { return (S.outbox || []).filter(function (it) { return it.owner === S.owner; }); }
   function pendingCount() { return myItems().filter(function (it) { return it.state === 'pending'; }).length; }
   function conflictItems() { return myItems().filter(function (it) { return it.state === 'conflict'; }); }
   function blockedItems() { return myItems().filter(function (it) { return it.state === 'blocked'; }); }
+  function unverifiedItems() { return myItems().filter(function (it) { return it.state === 'unverified'; }); }
 
   function queueEdit(cohort, code, base, data, label) {
-    S.outbox.push({
+    var it = {
       opId: uid(), owner: S.owner, kind: 'update', cohort: cohort, code: code,
       base: base, data: data, label: label, at: Date.now(), state: 'pending', msg: ''
-    });
-    return saveOutbox().then(function () {
-      if (!isOff() && S.session) return flushOutbox();
+    };
+    S.outbox.push(it);
+    return sealItem(it).then(saveOutbox).then(function () {
+      if (!isOff() && S.token && !lockedNow()) return flushOutbox();
     });
   }
 
@@ -686,8 +726,8 @@
   function queueOp(kind, obj) {
     var it = Object.assign({ opId: uid(), owner: S.owner, kind: kind, at: Date.now(), state: 'pending', msg: '' }, obj);
     S.outbox.push(it);
-    return saveOutbox().then(function () {
-      if (!isOff() && S.session) return flushOutbox();
+    return sealItem(it).then(saveOutbox).then(function () {
+      if (!isOff() && S.token && !lockedNow()) return flushOutbox();
     });
   }
 
@@ -712,12 +752,23 @@
     S.flushing = true;
     var chain = Promise.resolve();
     myItems().filter(function (it) { return it.state === 'pending'; }).forEach(function (it) {
-      chain = chain.then(function () { return flushOne(it); });
+      chain = chain.then(function () {
+        if (it.state !== 'pending') return null;      /* اتبعت من مسار تاني في نفس اللحظة */
+        return sealOk(it).then(function (ok) {
+          if (!ok) { it.state = 'unverified'; it.msg = 'البند ده مش موثّق من التطبيق — مش هيتبعت'; return null; }
+          it.state = 'sending';                        /* قفل البند عشان ما يتبعتش مرتين */
+          return flushOne(it);
+        });
+      });
     });
     return chain.then(function () {
       S.flushing = false;
+      /* أي بند فضل «بيتبعت» من غير نتيجة يرجع مستني، ما يضيعش */
+      S.outbox.forEach(function (it) { if (it.state === 'sending') it.state = 'pending'; });
       /* اللي اتزامن بيتشال من الطابور، عشان ما يتراكمش على الجهاز */
       S.outbox = S.outbox.filter(function (it) { return it.state !== 'done'; });
+      var bad = S.outbox.filter(function (it) { return it.owner === S.owner && it.state === 'unverified'; }).length;
+      if (bad) toast('فيه ' + bad + ' بند في الطابور مش موثّق ومش هيتبعت — بص على الرئيسية', true);
       return saveOutbox();
     })
       .then(function () { if (!isOff()) return syncAll(); })
@@ -740,7 +791,7 @@
           return;
         }
       }
-      return apiWrite('saveAttendance', [it.cohort, it.session, recs]).then(function (r) {
+      return apiWrite('saveAttendance', [it.cohort, it.session, recs], undefined, it.opId).then(function (r) {
         if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
         it.state = 'done';
       });
@@ -757,29 +808,37 @@
   function netErr(it) {
     return function (e) {
       var m = String((e && e.message) || '');
-      if (/انتهت الجلسة/.test(m)) { it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.msg = m; return; }
+      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
       it.state = 'blocked'; it.msg = m || 'مرفوض من السيرفر';
     };
   }
 
   /* إضافة طالب: الكود بييجي من السيرفر، والعمليات اللي بعده بتاخده */
   function flushCreate(it) {
-    return apiWrite('addStudent', [it.cohort, it.data]).then(function (r) {
+    return apiWrite('addStudent', [it.cohort, it.data], undefined, it.opId).then(function (r) {
       if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
       var code = r && (r.code || r.studentCode || (r.student && r.student.code));
       if (!code) { it.state = 'blocked'; it.msg = 'السيرفر ما رجّعش كود للطالب — الطالب لسه في الطابور'; return; }
       var old = it.code;
-      S.outbox.forEach(function (x) { if (x.code === old) x.code = code; });
-      it.code = code;
-      it.state = 'done';
+      return Promise.all(S.outbox.filter(function (x) { return x !== it && x.code === old; }).map(function (x) {
+        return sealOk(x).then(function (ok) {
+          x.code = code;
+          if (ok) return sealItem(x);
+          x.sig = '';
+          return null;
+        });
+      })).then(function () {
+        it.code = code;
+        it.state = 'done';
+      });
     }).catch(netErr(it));
   }
 
   function flushOne(it) {
     if (it.kind === 'create') return flushCreate(it);
-    if (it.kind === 'delete') return flushSimple(it, function () { return apiWrite('deleteStudent', [it.cohort, it.code]); });
-    if (it.kind === 'doc') return flushSimple(it, function () { return apiWrite('setDoc', [it.cohort, it.code, it.docCode, !!it.received]); });
+    if (it.kind === 'delete') return flushSimple(it, function () { return apiWrite('deleteStudent', [it.cohort, it.code], undefined, it.opId); });
+    if (it.kind === 'doc') return flushSimple(it, function () { return apiWrite('setDoc', [it.cohort, it.code, it.docCode, !!it.received], undefined, it.opId); });
     if (it.kind === 'att') return flushAtt(it);
     if (it.kind !== 'update') return Promise.resolve();
     return apiRead('getStudentFile', [it.cohort, it.code]).then(function (f) {
@@ -790,7 +849,7 @@
         it.msg = 'حد تاني عدّل الطالب ده بعد ما فتحته';
         return;
       }
-      return apiWrite('apiSyncUpdate', [it.cohort, it.code, it.base, it.data]).then(function (r) {
+      return apiWrite('apiSyncUpdate', [it.cohort, it.code, it.base, it.data], undefined, it.opId).then(function (r) {
         if (r && r.conflict) { it.state = 'conflict'; it.server = sanitizeRow(r.current || {}); it.msg = 'حد تاني عدّل الطالب ده'; return; }
         if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || ['مرفوض']).join(' · '); return; }
         it.state = 'done';
@@ -798,8 +857,8 @@
     }).catch(function (e) {
       var m = String((e && e.message) || '');
       /* الجلسة خلصت أو الشبكة وقعت: يفضل في الطابور ونعيد المحاولة */
-      if (/انتهت الجلسة/.test(m)) { it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.msg = m; return; }
+      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
       /* السيرفر ردّ برفض (صلاحيات/تحقق): إعادة المحاولة مش هتنفع — بنوقفها ونعرض السبب */
       it.state = 'blocked';
       it.msg = m || 'مرفوض من السيرفر';
@@ -811,7 +870,7 @@
      بيتصدّر هو نفسه اللي البوابة تقبله، ونفسه اللي التطبيق يقدر يستورده تاني. */
   function queueCalls() {
     return myItems().filter(function (it) { return it.state !== 'done'; }).map(function (it) {
-      if (it.kind === 'update') return { fn: 'apiSyncUpdate', args: [it.cohort, it.code, it.base || '', it.data], label: it.label, at: it.at };
+      if (it.kind === 'update') return { fn: 'apiSyncUpdate', args: [it.cohort, it.code, it.base || '', it.data], label: it.label, at: it.at, sealed: !!it.sig };
       if (it.kind === 'create') return { fn: 'addStudent', args: [it.cohort, it.data], label: it.label, at: it.at };
       if (it.kind === 'delete') return { fn: 'deleteStudent', args: [it.cohort, it.code], label: it.label, at: it.at };
       if (it.kind === 'doc') return { fn: 'setDoc', args: [it.cohort, it.code, it.docCode, !!it.received], label: it.label, at: it.at };
@@ -854,8 +913,9 @@
       else if (op.fn === 'saveAttendance') { it.kind = 'att'; it.cohort = op.args[0]; it.session = op.args[1]; it.records = op.args[2] || []; it.base = null; }
       S.outbox.push(it); n++;
     });
-    return saveOutbox()
-      .then(function () { if (!isOff() && S.token) return flushOutbox(); })
+    return Promise.all(S.outbox.filter(function (it) { return it.imported; }).map(sealItem))
+      .then(saveOutbox)
+      .then(function () { if (!isOff() && S.token && !lockedNow()) return flushOutbox(); })
       .then(function () { render(); return n; });
   }
   function pickQueueFile() {
@@ -1139,7 +1199,8 @@
     var pend = myItems().filter(function (it) { return it.state === 'pending'; });
     var conf = conflictItems();
     var blk = blockedItems();
-    if (!pend.length && !conf.length && !blk.length) return '';
+    var unv = unverifiedItems();
+    if (!pend.length && !conf.length && !blk.length && !unv.length) return '';
     var out = '<div class="card"><h2>مستني المزامنة</h2>';
     if (pend.length) {
       out += '<div class="muted">' + pend.length + ' تعديل محفوظ على الجهاز، هيتبعت أول ما النت يرجع.</div>' +
@@ -1160,6 +1221,19 @@
             '<div class="bar" style="margin-top:8px">' +
             '<button class="mini" data-take="' + esc(it.opId) + '">استخدم نسختي</button>' +
             '<button class="mini" data-drop="' + esc(it.opId) + '">سيب نسخة السيرفر</button>' +
+            '</div></div>';
+        }).join('');
+    }
+    if (unv.length) {
+      out += '<h3 style="color:var(--bad)">بند مش موثّق — مش هيتبعت</h3>' +
+        '<div class="muted">البند ده اتكتب في الطابور من برّه التطبيق، أو بكلمة سر تانية. لو انت اللي عملته، وثّقه وابعته.</div>' +
+        unv.map(function (it) {
+          return '<div class="docrow" style="display:block">' +
+            '<div><b>' + esc(it.label || it.code) + '</b></div>' +
+            '<div class="muted">' + esc(it.msg || '') + '</div>' +
+            '<div class="bar" style="margin-top:8px">' +
+            '<button class="mini" data-vouch="' + esc(it.opId) + '">وثّق وابعت</button>' +
+            '<button class="mini" data-vdrop="' + esc(it.opId) + '">امسح البند</button>' +
             '</div></div>';
         }).join('');
     }
@@ -1222,7 +1296,23 @@
         if (!it) return;
         it.base = fingerprint(it.server || {});      /* الأساس بقى نسخة السيرفر */
         it.state = 'pending'; it.server = null; it.msg = '';
-        saveOutbox().then(function () { flushOutbox(); });
+        sealItem(it).then(saveOutbox).then(function () { flushOutbox(); });
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-vouch]'), function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-vouch');
+        var it = myItems().filter(function (x) { return x.opId === id; })[0];
+        if (!it) return;
+        it.state = 'pending'; it.msg = '';
+        sealItem(it).then(saveOutbox).then(function () { flushOutbox(); render(); });
+      };
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-vdrop]'), function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-vdrop');
+        S.outbox = S.outbox.filter(function (x) { return x.opId !== id; });
+        saveOutbox().then(function () { render(); });
       };
     });
     Array.prototype.forEach.call(document.querySelectorAll('[data-drop]'), function (b) {
