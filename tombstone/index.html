@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>نظام المعهد — اتنقل لمكان جديد</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:#f6f7f9;color:#1a3359;font-family:"Noto Naskh Arabic","Noto Sans Arabic",Tahoma,Arial,sans-serif}
+  .box{max-width:420px;padding:28px 22px;text-align:center;line-height:1.9}
+  h1{font-size:20px;margin:0 0 10px}
+  p{margin:0 0 14px;color:#4a5568;font-size:15px}
+  a.btn{display:inline-block;padding:12px 20px;border-radius:12px;background:#1a3359;color:#fff;
+        text-decoration:none;font-size:15px}
+  .url{direction:ltr;font-family:monospace;font-size:13px;color:#4a5568;word-break:break-all}
+</style>
+</head>
+<body>
+  <div class="box">
+    <h1>التطبيق اتنقل لعنوان جديد</h1>
+    <p>النسخة القديمة دي اتقفلت. افتح التطبيق من العنوان الجديد، وثبّته على الشاشة من هناك.</p>
+    <p class="url">__NEW_URL__</p>
+    <a class="btn" href="__NEW_URL__">افتح التطبيق</a>
+    <p style="margin-top:18px;font-size:13px">لو الصفحة ما نقلتكش لوحدها، دوس الزرار فوق.</p>
+  </div>
+<script>
+  /* الصفحة دي لغرض واحد: تسليم كل جهاز ثبّت التطبيق من العنوان القديم للجديد.
+     التحويل الفوري مش كفاية لوحده — لازم الـservice worker القديم يتشال الأول. */
+  (function () {
+    var target = '__NEW_URL__';
+    if (!target || target.indexOf('__NEW') === 0) return;
+    var go = function () { location.replace(target); };
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      navigator.serviceWorker.getRegistrations().then(function (rs) {
+        return Promise.all(rs.map(function (r) { return r.unregister(); }));
+      }).then(function () {
+        if (window.caches && caches.keys) {
+          return caches.keys().then(function (keys) {
+            return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+          });
+        }
+      }).then(go, go);
+    } else { go(); }
+  })();
+</script>
+</body>
+</html>
