@@ -702,7 +702,7 @@
       return apiRead('getStudentFile', [cohortKey, code]).then(function (f) {
         var safe = sanitizeFile(f);
         return kvPut(ck('file:' + cohortKey + '|' + code), { data: safe, at: Date.now() })
-          .then(function () { return f; });
+          .then(function () { return safe; });   /* المقنّع هو اللي بيرجع، زي الكاش بالحرف */
       }).catch(function () { return cached ? cached.data : null; });
     });
   }
@@ -860,7 +860,11 @@
     return function (e) {
       var m = String((e && e.message) || '');
       if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
+      /* رد مقطوع أو مش مفهوم (500، صفحة HTML من Apps Script في البداية الباردة):
+         ده عطل مؤقت مش رفض. البند يفضل مستني ويتعاد، ما يتحبسش تحت «اترفض» */
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError|رد غير مفهوم|رد ناقص|مفيش نتيجة|\b5\d\d\b/.test(m)) {
+        it.state = 'pending'; it.msg = m; return;
+      }
       it.state = 'blocked'; it.msg = m || 'مرفوض من السيرفر';
     };
   }
@@ -905,15 +909,7 @@
         if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || ['مرفوض']).join(' · '); return; }
         it.state = 'done';
       });
-    }).catch(function (e) {
-      var m = String((e && e.message) || '');
-      /* الجلسة خلصت أو الشبكة وقعت: يفضل في الطابور ونعيد المحاولة */
-      if (/انتهت الجلسة/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.state = 'pending'; it.msg = m; return; }
-      /* السيرفر ردّ برفض (صلاحيات/تحقق): إعادة المحاولة مش هتنفع — بنوقفها ونعرض السبب */
-      it.state = 'blocked';
-      it.msg = m || 'مرفوض من السيرفر';
-    });
+    }).catch(netErr(it));   /* نفس تصنيف الفشل: مؤقت يتعاد، ولا رفض حقيقي يتوقف */
   }
 
   /* ===== 7c-2. تصدير الطابور واسترجاعه =====
@@ -1269,7 +1265,7 @@
         pend.map(function (it) {
           return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-warn">مستني</span></div>';
         }).join('') +
-        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>' +
+        '<button class="btn primary" id="btnFlush" style="margin-top:10px">زامن دلوقتي</button>' +
         '<button class="btn" id="btnExp" style="margin-top:10px">صدّر التعديلات (ملف)</button>';
     }
     if (conf.length) {
@@ -1351,7 +1347,11 @@
       syncAll().then(function () { return flushOutbox(); });
     };
     var bf = $('#btnFlush');
-    if (bf) bf.onclick = function () { flushOutbox(); };
+    if (bf) bf.onclick = function () {
+      /* محاولة يدوية: بنجرّب الشبكة من جديد بدل ما الزرار يفضل ميت */
+      S.netFail = false; S.syncErr = '';
+      syncAll().then(function () { return flushOutbox(); });
+    };
     var be = $('#btnExp');
     if (be) be.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
     var bi = $('#btnImp');
