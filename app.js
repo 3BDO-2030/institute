@@ -731,29 +731,33 @@
     hdr(S.session ? (S.session.name || 'الرئيسية') : 'الرئيسية');
     if (!S.session) { go('#/login'); return; }
     var cards = S.cohorts.map(function (c) {
-      return '<button data-k="' + esc(c.key) + '"><b>' + fixYears(esc(c.label)) + '</b>' +
-        '<span dir="ltr">' + esc(c.year || '') + '</span><em>' + esc(c.count != null ? c.count : '—') + '</em>' +
-        '<span>طالب</span></button>';
+      var short = String(c.label || '').replace(/\s*\d{4}\s*-\s*\d{4}\s*/, '').trim() || c.label;
+      return '<button data-k="' + esc(c.key) + '">' +
+        '<span class="coh-n">' + esc(c.count != null ? c.count : '—') + '</span>' +
+        '<span class="coh-t"><b>' + esc(short) + '</b><i dir="ltr">' + esc(c.year || '') + '</i></span>' +
+        '<span class="chev">›</span></button>';
     }).join('');
+    var initial = String(S.session.name || 'م').trim().charAt(0);
     $('#app').innerHTML = '' +
-      '<div class="card tight">' +
-      '<div class="bar">' +
-      '<span class="chip">' + (isOff() ? 'أوفلاين' : 'متصل') + '</span>' +
-      '<span class="chip">آخر تحديث: ' + esc(since(S.lastSync)) + '</span>' +
-      (S.session.role ? '<span class="chip">' + esc(S.session.role) + '</span>' : '') +
+      '<div class="hello">' +
+      '<div class="avatar">' + esc(initial) + '</div>' +
+      '<div class="who"><b>' + esc(S.session.name || '') + '</b><span>' + esc(S.session.role || '') + '</span></div>' +
+      '<span class="dot' + (isOff() ? ' off' : '') + '" title="' + (isOff() ? 'أوفلاين' : 'متصل') + '"></span>' +
       '</div>' +
-      '<div class="muted">' + esc(fmt(S.lastSync)) + '</div>' +
-      (S.syncErr && !isOff() ? '<div class="err" style="margin-top:10px">' + esc(S.syncErr) + '</div>' : '') +
-      '<div class="bar" style="margin-top:10px">' +
-      '<button class="btn primary" id="btnSync"' + (isOff() || S.busy ? ' disabled' : '') + '>' + (S.busy ? 'بيحدّث…' : 'تحديث البيانات') + '</button>' +
-      '<button class="btn" id="btnLock">قفل</button>' +
-      '<button class="btn" id="btnOut">خروج</button>' +
-      '</div></div>' +
+      '<div class="syncbar">' +
+      '<span>' + (isOff() ? 'بيانات محفوظة' : 'آخر تحديث') + ' · ' + esc(since(S.lastSync)) + '</span>' +
+      '<button class="linkbtn" id="btnSync"' + (isOff() || S.busy ? ' disabled' : '') + '>' + (S.busy ? 'بيحدّث…' : 'تحديث') + '</button>' +
+      '</div>' +
+      (S.syncErr && !isOff() ? '<div class="err">' + esc(S.syncErr) + '</div>' : '') +
       pendingCard() +
       (S.cohorts.length
         ? '<div class="cohort">' + cards + '</div>'
         : '<div class="card"><div class="empty">مفيش فرق محفوظة على الجهاز.<br>اتصل بالنت واعمل تحديث.</div></div>') +
-      '<p class="foot">نسخة الأوفلاين — البيانات بتتحفظ على الجهاز ده بس، والرقم القومي مقنّع</p>';
+      '<div class="actions">' +
+      '<button class="btn" id="btnLock">قفل</button>' +
+      '<button class="btn" id="btnOut">خروج</button>' +
+      '</div>' +
+      '<p class="foot">البيانات على الجهاز ده بس، والرقم القومي مقنّع</p>';
     Array.prototype.forEach.call(document.querySelectorAll('.cohort button'), function (b) {
       b.onclick = function () { go('#/students/' + b.getAttribute('data-k')); };
     });
