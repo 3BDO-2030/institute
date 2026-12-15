@@ -480,6 +480,39 @@
   function getStudents(cohortKey) {
     return kvGet(ck('students:' + cohortKey)).then(function (r) { return r ? r.v.data : null; });
   }
+  function getSessions(cohortKey) {
+    return kvGet(ck('sessions:' + cohortKey)).then(function (r) { return r ? r.v.data : null; });
+  }
+  function loadSessions(cohortKey) {
+    return getSessions(cohortKey).then(function (cached) {
+      if (isOff() || !S.session) return cached;
+      return apiRead('getSessions', [cohortKey]).then(function (d) {
+        var safe = (d || []).map(function (x) { return { code: x.code, date: x.date }; });
+        return kvPut(ck('sessions:' + cohortKey), { data: safe, at: Date.now() }).then(function () { return safe; });
+      }).catch(function () { return cached; });
+    });
+  }
+  function getAtt(cohortKey, session) {
+    return kvGet(ck('att:' + cohortKey + ':' + session)).then(function (r) { return r ? r.v.data : null; });
+  }
+  function loadAtt(cohortKey, session) {
+    return getAtt(cohortKey, session).then(function (cached) {
+      if (isOff() || !S.session) return cached;
+      return apiRead('getAttendance', [cohortKey, session]).then(function (d) {
+        var safe = {
+          session: d.session, date: d.date,
+          rows: (d.rows || []).map(function (x) { return { code: x.code, name: x.name, status: x.status }; })
+        };
+        return kvPut(ck('att:' + cohortKey + ':' + session), { data: safe, at: Date.now() }).then(function () { return safe; });
+      }).catch(function () { return cached; });
+    });
+  }
+  function pendingAtt(cohortKey, session) {
+    return myItems().filter(function (it) {
+      return it.kind === 'att' && it.cohort === cohortKey && it.session === session && it.state !== 'done';
+    })[0] || null;
+  }
+
   function getDocs(cohortKey) {
     return kvGet(ck('docs:' + cohortKey)).then(function (r) { return r ? r.v.data : null; });
   }
@@ -562,6 +595,29 @@
       .catch(function () { S.flushing = false; });
   }
 
+  /* حضور محاضرة: بنقارن اللي اتسجّل على السيرفر باللي كان وقت الفتح، والاختلاف بيتعرض مش بيتكتب فوقه */
+  function flushAtt(it) {
+    return apiRead('getAttendance', [it.cohort, it.session]).then(function (cur) {
+      var map = {};
+      (cur.rows || []).forEach(function (r) { map[r.code] = r.status || ''; });
+      var recs = it.records || [];
+      for (var i = 0; i < recs.length; i++) {
+        var was = it.base ? it.base[recs[i].code] : null;
+        var now = map[recs[i].code] || '';
+        if (was != null && was !== now) {
+          it.state = 'conflict';
+          it.server = { code: recs[i].code, name: recs[i].name || '', was: was, now: now };
+          it.msg = 'حد تاني سجّل حضور ' + (recs[i].name || recs[i].code) + ' قبل كده';
+          return;
+        }
+      }
+      return apiWrite('saveAttendance', [it.cohort, it.session, recs]).then(function (r) {
+        if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
+        it.state = 'done';
+      });
+    }).catch(netErr(it));
+  }
+
   function flushSimple(it, call) {
     return call().then(function (r) {
       if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
@@ -595,6 +651,7 @@
     if (it.kind === 'create') return flushCreate(it);
     if (it.kind === 'delete') return flushSimple(it, function () { return apiWrite('deleteStudent', [it.cohort, it.code]); });
     if (it.kind === 'doc') return flushSimple(it, function () { return apiWrite('setDoc', [it.cohort, it.code, it.docCode, !!it.received]); });
+    if (it.kind === 'att') return flushAtt(it);
     if (it.kind !== 'update') return Promise.resolve();
     return apiRead('getStudentFile', [it.cohort, it.code]).then(function (f) {
       if (!f || !f.student) { it.state = 'blocked'; it.msg = 'الطالب مش موجود على السيرفر'; return; }
@@ -968,11 +1025,13 @@
         '<span class="chip">مكتمل: ' + esc(data.verified != null ? data.verified : '—') + '</span>' +
         (isOff() ? '<span class="chip">محفوظ</span>' : '') + '</div>' +
         '<input class="search" id="q" placeholder="ابحث بالاسم أو الكود أو الرقم القومي" autocomplete="off">' +
-        '<button class="btn primary block" id="btnAdd" style="margin-bottom:10px">＋ إضافة طالب</button>' +
+        '<div class="bar" style="margin-bottom:10px"><button class="btn primary" id="btnAdd">＋ إضافة طالب</button>' +
+        '<button class="btn" id="btnAtt">الحضور</button></div>' +
         '<div class="list" id="list"></div>';
       $('#app').innerHTML = html;
       $('#bk').onclick = function () { go('#/home'); };
       $('#btnAdd').onclick = function () { go('#/new/' + cohortKey); };
+      $('#btnAtt').onclick = function () { go('#/sessions/' + cohortKey); };
       function paint(filter) {
         var f = normAr(filter);
         var dels = pendingDeletes(cohortKey).map(function (x) { return x.code; });
@@ -1131,6 +1190,128 @@
       };
   }
 
+  function viewSessions(cohortKey) {
+    var c = S.cohorts.filter(function (x) { return x.key === cohortKey; })[0] || { label: 'الفرقة' };
+    hdr('محاضرات ' + String(c.label || '').replace(/\s*\d{4}\s*-\s*\d{4}\s*/, ''));
+    $('#app').innerHTML = '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
+    loadSessions(cohortKey).then(function (list) {
+      var html = '<button class="back" id="bk">‹ رجوع</button>';
+      if (!list || !list.length) {
+        html += '<div class="card"><div class="empty">مفيش محاضرات محفوظة للفرقة دي.<br>افتح النت واعمل تحديث.</div></div>';
+      } else {
+        html += '<div class="bar"><span class="chip">' + esc(list.length) + ' محاضرة</span>' + (isOff() ? '<span class="chip">محفوظ</span>' : '') + '</div>' +
+          '<div class="list">' + list.map(function (x) {
+            var p = pendingAtt(cohortKey, x.code);
+            return '<div class="item" data-s="' + esc(x.code) + '">' +
+              '<div class="nm"><b>' + esc(x.code) + '</b><span>' + esc(x.date || '') + '</span></div>' +
+              (p ? '<span class="pill p-warn">هيتبعت</span>' : '') + '<span class="go">‹</span></div>';
+          }).join('') + '</div>';
+      }
+      $('#app').innerHTML = html;
+      $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+      Array.prototype.forEach.call(document.querySelectorAll('.item[data-s]'), function (el) {
+        el.onclick = function () { go('#/att/' + cohortKey + '/' + encodeURIComponent(el.getAttribute('data-s'))); };
+      });
+    });
+  }
+
+  function viewAtt(cohortKey, session) {
+    hdr('تسجيل الحضور');
+    $('#app').innerHTML = '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
+    loadAtt(cohortKey, session).then(function (d) {
+      var rows = (d && d.rows) || [];
+      if (!rows.length) {
+        $('#app').innerHTML = '<button class="back" id="bk">‹ رجوع</button><div class="card"><div class="empty">مفيش بيانات حضور محفوظة للمحاضرة دي.<br>افتح النت واعمل تحديث.</div></div>';
+        $('#bk').onclick = function () { go('#/sessions/' + cohortKey); };
+        return;
+      }
+      var base = {};
+      rows.forEach(function (r) { base[r.code] = r.status || ''; });
+      var draft = {};
+      rows.forEach(function (r) { draft[r.code] = r.status || ''; });
+      var p = pendingAtt(cohortKey, session);
+      if (p) (p.records || []).forEach(function (r) { draft[r.code] = r.status; });
+
+      function counts() {
+        var a = 0, b = 0, c = 0;
+        rows.forEach(function (r) { var v = draft[r.code]; if (v === 'حاضر') a++; else if (v === 'متأخر') b++; else if (v === 'غايب') c++; });
+        return { p: a, l: b, a: c };
+      }
+      function paint(f) {
+        var q = normAr(f || '');
+        var list = rows.filter(function (r) { return !q || normAr(r.name + ' ' + r.code).indexOf(q) >= 0; });
+        var k = counts();
+        $('#attList').innerHTML = list.map(function (r) {
+          var v = draft[r.code];
+          return '<div class="attrow">' +
+            '<div class="nm"><b>' + esc(r.name) + '</b><span class="mono">' + esc(r.code) + '</span></div>' +
+            '<div class="attbtns">' +
+            ['حاضر', 'متأخر', 'غايب'].map(function (st) {
+              return '<button class="attb' + (v === st ? ' on' : '') + '" data-c="' + esc(r.code) + '" data-st="' + st + '">' + st + '</button>';
+            }).join('') + '</div></div>';
+        }).join('') || '<div class="empty">مفيش نتيجة</div>';
+        $('#attCount').textContent = 'حاضر ' + k.p + ' · متأخر ' + k.l + ' · غايب ' + k.a;
+        Array.prototype.forEach.call(document.querySelectorAll('.attb'), function (b) {
+          b.onclick = function () {
+            draft[b.getAttribute('data-c')] = b.getAttribute('data-st');
+            paint($('#q').value);
+          };
+        });
+      }
+
+      $('#app').innerHTML = '' +
+        '<button class="back" id="bk">‹ رجوع</button>' +
+        '<div class="card tight">' +
+        (p ? '<div class="pendstrip">حضور محفوظ على الجهاز — هيتبعت لما النت يرجع</div>' : '') +
+        '<div class="bar"><span class="chip mono">' + esc(session) + '</span><span class="chip">' + esc((d && d.date) || '') + '</span></div>' +
+        '<div class="bar" style="margin-top:8px"><span class="muted" id="attCount"></span></div>' +
+        '</div>' +
+        '<input class="search" id="q" placeholder="ابحث بالاسم أو الكود" autocomplete="off">' +
+        '<div class="bar" style="margin-bottom:10px"><button class="btn" id="btnAll">الكل حاضر</button><button class="btn" id="btnPrint">طباعة الشيت</button></div>' +
+        '<div class="attlist" id="attList"></div>' +
+        '<div class="bar" style="margin-top:12px"><button class="btn primary block" id="btnSave">حفظ الحضور</button></div>';
+
+      paint('');
+      $('#bk').onclick = function () { go('#/sessions/' + cohortKey); };
+      $('#q').oninput = function (e) { paint(e.target.value); };
+      $('#btnAll').onclick = function () { rows.forEach(function (r) { draft[r.code] = 'حاضر'; }); paint($('#q').value); };
+      $('#btnPrint').onclick = function () {
+        window.__attPrint = { cohort: cohortKey, session: session, date: (d && d.date) || '', rows: rows.map(function (r) { return { name: r.name, code: r.code, status: draft[r.code] || '' }; }) };
+        go('#/attprint/' + cohortKey + '/' + encodeURIComponent(session));
+      };
+      $('#btnSave').onclick = function () {
+        var recs = rows.filter(function (r) { return (draft[r.code] || '') && draft[r.code] !== (base[r.code] || ''); })
+          .map(function (r) { return { code: r.code, name: r.name, status: draft[r.code] }; });
+        if (!recs.length) { toast('مفيش تغيير', true); return; }
+        queueOp('att', { cohort: cohortKey, session: session, records: recs, base: base, label: session + ' — ' + recs.length + ' طالب' }).then(function () {
+          toast('اتحفظ — ' + (isOff() ? 'هيتبعت لما النت يرجع' : 'بيتبعت للسيرفر'));
+          go('#/sessions/' + cohortKey);
+        });
+      };
+    });
+  }
+
+  function viewAttPrint(cohortKey, session) {
+    var d = window.__attPrint || { rows: [] };
+    var c = S.cohorts.filter(function (x) { return x.key === cohortKey; })[0] || {};
+    document.body.classList.add('printsheet');
+    $('#app').innerHTML = '' +
+      '<button class="back noprint" id="bk">‹ رجوع</button>' +
+      '<div class="bar noprint" style="margin-bottom:10px"><button class="btn primary" id="btnDoPrint">طباعة</button></div>' +
+      '<div class="sheet">' +
+      '<h2>كشف حضور</h2>' +
+      '<div class="sheetmeta">' + esc(c.label || '') + ' · محاضرة ' + esc(session) + ' · ' + esc(d.date || '') + '</div>' +
+      '<table><thead><tr><th>#</th><th>الكود</th><th>الاسم</th><th>الحالة</th><th>التوقيع</th></tr></thead><tbody>' +
+      (d.rows || []).map(function (r, i) {
+        return '<tr><td>' + (i + 1) + '</td><td class="mono">' + esc(r.code) + '</td><td>' + esc(r.name) + '</td><td>' + esc(r.status || '') + '</td><td></td></tr>';
+      }).join('') +
+      '</tbody></table>' +
+      '<div class="sheetfoot">توقيع المدرّس: ____________________</div>' +
+      '</div>';
+    $('#bk').onclick = function () { document.body.classList.remove('printsheet'); go('#/att/' + cohortKey + '/' + encodeURIComponent(session)); };
+    $('#btnDoPrint').onclick = function () { logCopy('print'); window.print(); };
+  }
+
   function viewNew(cohortKey) {
     hdr('إضافة طالب');
     var c = S.cohorts.filter(function (x) { return x.key === cohortKey; })[0] || {};
@@ -1233,6 +1414,9 @@
     if (t.name === 'student' && t.a && t.b) return viewStudent(t.a, t.b);
     if (t.name === 'edit' && t.a && t.b) return viewEdit(t.a, t.b);
     if (t.name === 'new' && t.a) return viewNew(t.a);
+    if (t.name === 'sessions' && t.a) return viewSessions(t.a);
+    if (t.name === 'att' && t.a && t.b) return viewAtt(t.a, t.b);
+    if (t.name === 'attprint' && t.a && t.b) return viewAttPrint(t.a, t.b);
     return viewHome();
   }
 

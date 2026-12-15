@@ -196,3 +196,30 @@ body.nocopy{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none
 body.nocopy input,body.nocopy textarea{-webkit-user-select:text;user-select:text}
 #app.blurred{filter:blur(9px)}
 @media print{ #app,#wm,#net,.hdr,.toast,.modal{display:none!important} body::after{content:"الطباعة ممنوعة";font-size:18px;color:#000} }
+
+/* شبكة الحضور */
+.attlist{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff}
+.attrow{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;border-top:1px solid var(--line);min-height:56px}
+.attrow:first-child{border-top:0}
+.attrow .nm{flex:1;min-width:0}
+.attrow .nm b{display:block;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attrow .nm span{font-size:10.5px;color:var(--muted);direction:ltr}
+.attbtns{display:flex;gap:4px}
+.attb{border:1px solid var(--line);background:#fff;border-radius:8px;font:inherit;font-size:11.5px;padding:7px 9px;min-height:38px;color:var(--muted)}
+.attb.on{background:var(--navy);border-color:var(--navy);color:#fff;font-weight:600}
+/* شيت الطباعة */
+.sheet{background:#fff;padding:18px;color:#000}
+.sheet h2{font-size:18px;margin-bottom:6px}
+.sheetmeta{font-size:12px;color:#444;margin-bottom:10px}
+.sheet table{width:100%;border-collapse:collapse;font-size:12px}
+.sheet th,.sheet td{border:1px solid #999;padding:5px 6px;text-align:right}
+.sheetfoot{margin-top:14px;font-size:12px}
+@media print{
+  body.printsheet #app{display:block!important}
+  body.printsheet .hdr,body.printsheet #net,body.printsheet .toast,body.printsheet .noprint{display:none!important}
+  body.printsheet::after{content:""}
+  body.printsheet .sheet{display:block}
+}
+
+.sheet td.mono{white-space:nowrap;direction:ltr;text-align:center}
+.sheet th{background:#f2f2f2}

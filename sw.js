@@ -1,7 +1,7 @@
 /* نظام المعهد — service worker
    بيحفظ هيكل التطبيق على الجهاز عشان يفتح من غير نت.
    نداءات الـAPI رايحة لجوجل (أصل تاني) ومش بتتعرض هنا خالص. */
-var V = 'mahad-v12';
+var V = 'mahad-v13';
 var SHELL = [
   './', './index.html', './app.js', './app.css',
   './manifest.json', './font-ar.woff', './icon-192.png', './icon-512.png'
