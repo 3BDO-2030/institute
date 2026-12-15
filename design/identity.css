@@ -1,12 +1,10 @@
 /* ===== هوية المعهد — طبقة التصميم =====
    تحمَّل بعد app.css. لا تلمس أوراق الطباعة ولا منع النسخ ولا التوست. */
-@font-face{font-family:"Amiri";font-style:normal;font-weight:700;font-display:swap;
-  src:url("fonts/amiri-arabic-700.woff2") format("woff2")}
 :root{
   --i-navy900:#0E2340;--i-navy:#1B3B63;--i-navy100:#E8EEF6;
   --i-ink:#16202E;--i-muted:#55616F;--i-line:#DFE5EC;--i-line2:#78859A;--i-canvas:#F4F6F9;
   --i-teal:#0F6E6E;--i-teal50:#E6F2F1;--i-amber:#8A5A00;--i-amber50:#FDF3DC;
-  --i-red:#9B2C2C;--i-red50:#FBEAEA;--i-disp:"Amiri","NotoUI",serif;
+  --i-red:#9B2C2C;--i-red50:#FBEAEA;--i-disp:"NotoUI","Segoe UI",Tahoma,sans-serif;
 }
 .hdr h1{font-family:var(--i-disp);font-size:17px;line-height:26px;letter-spacing:0}
 h2{font-family:var(--i-disp);font-size:15px;line-height:26px}
@@ -56,3 +54,8 @@ h3{font-family:var(--i-disp);font-size:14px;line-height:24px}
     font-size:13.5px;line-height:20px;color:var(--i-muted)}
   .item .nm{flex:1 1 auto}
 }
+
+/* ===== عناصر النماذج ما بترثش الخط تلقائياً =====
+   زر أو خانة بدون قاعدة صريحة بياخدوا خط النظام (Arial)، و Arial ماعندهوش حروف عربية،
+   فالكلمة بتترسم بشكل تاني — «روح» بتتقرا «رج». القاعدة دي بتخليهم يرثوا خط التطبيق. */
+button,input,select,textarea,optgroup,option{font-family:inherit}
