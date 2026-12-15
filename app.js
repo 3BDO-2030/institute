@@ -1524,7 +1524,19 @@
     var bits = [];
     if (it.attempts) bits.push('محاولة ' + it.attempts);
     if (days >= 1) bits.push('من ' + days + ' يوم');
+    /* الموظف واقف قدام «مستني» ومحتاج يعرف يستنى ولا يدوس «زامن دلوقتي».
+       من غير السطر ده مفيش طريقة يعرف غير إنه يخمّن. */
+    var wait = retryNote(it);
+    if (wait) bits.push(wait);
     return bits.join(' · ');
+  }
+  function retryNote(it) {
+    var left = Number((it || {}).nextTry || 0) - Date.now();
+    if (!left || left <= 0) return '';
+    var mins = Math.ceil(left / 60000);
+    if (mins <= 1) return 'هيتبعت تاني بعد أقل من دقيقة';
+    if (mins < 60) return 'هيتبعت تاني بعد ' + mins + ' دقيقة';
+    return 'هيتبعت تاني بعد ' + Math.ceil(mins / 60) + ' ساعة';
   }
   /* سطور التعارض: نص عادي (بيتعمله escape وقت العرض) */
   function conflictLines(it) {

@@ -74,23 +74,17 @@ test.describe('the queue the staff member never sees', () => {
     await expect(app, 'no duplicate of the item that was already migrated').toContainText('2 تعديل');
   });
 
-  /* NOT GREEN YET, and deliberately not deleted. The behaviour itself is
-     verified by hand: after one failed attempt the item carries attempts=1 and a
-     nextTry about 27 seconds out, an automatic sync inside that window sends
-     nothing, and «زامن دلوقتي» sends it immediately. What is missing is a
-     deterministic way to place the test inside that window: the bridge records a
-     call even when it answers 500, and the failing attempt's timing depends on
-     the app's own retry sleep, so the spec races the clock it is trying to test.
-     It needs either an injectable clock or an observable "waiting until" in the
-     UI. Left as fixme rather than loosened into a test that always passes. */
-  test.fixme('a failed item waits for its backoff, and a manual sync forces past it', async ({ page, server, world }) => {
+  /* The card has to answer the question the staff member actually has: do I
+     wait, or do I press «زامن دلوقتي»? So the wait is on screen, and the test
+     asserts that text instead of racing a hidden timer. */
+  test('a failed item says when it will retry, and a manual sync forces past it', async ({ page, server, world }) => {
     const errors = collectPageErrors(page);
     await signIn(page, server);
     await openCohort(page, 'C1');
     await openStudent(page, 'TEST-001');
 
-    /* save while the bridge is unreachable, then force one attempt so a failure
-       actually happens and the backoff starts */
+    /* save while the bridge is unreachable, then make one attempt fail for real:
+       a bad reply fails the attempt without pretending the phone is offline */
     world.mode = 'offline';
     await page.click('#btnEdit');
     await page.fill('#fPhone', '01000000333');
@@ -98,19 +92,22 @@ test.describe('the queue the staff member never sees', () => {
     await page.click('#bk');
     await page.click('#bk');
     await expect(page.locator('#app')).toContainText('مستني المزامنة');
+
+    world.mode = 'http500';
     await page.click('#btnSync');
-    await page.waitForTimeout(2500);
+    /* the card now says when it will try again — that is the state the rest of
+       this test depends on, so wait for it rather than for a timer */
+    await expect(page.locator('#app'), 'the card says when the next attempt is')
+      .toContainText('هيتبعت تاني بعد', { timeout: 20000 });
 
     /* the connection is back, but the item is inside its wait: an automatic
-       attempt must respect the spacing and send nothing */
+       attempt must respect it and change nothing on the server */
     world.mode = 'ok';
     const phoneOnServer = () => world.roster.C1.students.filter(s => s.code === 'TEST-001')[0].phone;
     const beforePhone = phoneOnServer();
     await page.click('#btnSync');
     await page.waitForTimeout(3000);
-    /* the bridge records a call even when it answers 500, so the honest check is
-       the server's own value: an automatic attempt inside the wait changes nothing */
-    expect(phoneOnServer(), 'an automatic attempt does not ignore the backoff').toBe(beforePhone);
+    expect(phoneOnServer(), 'an automatic attempt does not ignore the wait').toBe(beforePhone);
 
     /* the staff member presses the manual sync: that one goes now */
     await page.click('#btnFlush');
