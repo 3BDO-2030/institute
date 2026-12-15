@@ -2102,6 +2102,16 @@
         $('#bk').onclick = function () { go('#/students/' + cohortKey); };
         return;
       }
+      /* التعديل بيتقارن بملف الطالب على السيرفر. لو الملف مش محفوظ على الجهاز
+         مفيش أساس للمقارنة، والتعديل يبقى بلا حماية من التعارض — فبنقوله
+         بصراحة بدل ما نفتح فورم ونخفّض الحماية من غير ما حد يعرف. */
+      if (!file || !file.student) {
+        $('#app').innerHTML = '<button class="back" id="bk">‹ رجوع</button>' +
+          '<div class="card"><div class="empty">مش قادر أفتح التعديل: ملف الطالب مش محفوظ على الجهاز.<br>' +
+          'افتح النت واعمل تحديث، وبعدها عدّل.</div></div>';
+        $('#bk').onclick = function () { go('#/student/' + cohortKey + '/' + encodeURIComponent(code)); };
+        return;
+      }
       editForm(cohortKey, code, row, row);
     });
   }

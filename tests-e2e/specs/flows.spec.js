@@ -1,5 +1,6 @@
 'use strict';
-const { test, expect, signIn, openCohort, openStudent, exportQueue, importQueue } = require('../fixtures/base');
+const { test, expect, signIn, openCohort, openStudent, exportQueue, importQueue, goOffline } = require('../fixtures/base');
+const { idbDel, ownerOf } = require('../fixtures/idb');
 const { attachBridge } = require('../fixtures/bridge');
 const { USER } = require('../fixtures/data');
 const path = require('path');
@@ -114,6 +115,31 @@ test.describe('the flows a staff member does', () => {
     expect(onServer.phone, 'the edit reached the server').toBe('01000000777');
     const updates = world.calls.filter(c => c.fn === 'apiSyncUpdate');
     expect(updates.length, 'exactly one update, not a retry loop').toBe(1);
+  });
+
+  /* The edit form compares against the student file from the server. Without
+     that file there is no basis for the comparison, so the app must say so
+     rather than open a form whose save silently has no conflict protection. */
+  test('without the student file the app refuses to edit instead of editing blind', async ({ page, server, world, context }) => {
+    await signIn(page, server);
+    await openCohort(page, 'C1');
+    await openStudent(page, 'TEST-001');
+    const owner = await ownerOf(page);
+    expect(owner).toBeTruthy();
+    await idbDel(page, 'u:' + owner + ':file:C1|TEST-001');
+
+    await goOffline(context, world);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('#lk')).toBeVisible({ timeout: 30000 });
+    await page.fill('#lk', USER.pass);
+    await page.click('#lbk');
+    /* the app restores the route it was on, so this lands on the record itself */
+    await expect(page.locator('#btnEdit'), 'the record screen came back after unlock')
+      .toBeVisible({ timeout: 30000 });
+    await page.click('#btnEdit');
+
+    await expect(page.locator('#app'), 'the reason is stated').toContainText('ملف الطالب مش محفوظ');
+    await expect(page.locator('#fSave'), 'no form is opened without a basis to compare').toHaveCount(0);
   });
 
   test('saves an attendance register for one session', async ({ page, server, world }) => {
