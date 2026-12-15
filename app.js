@@ -1049,9 +1049,12 @@
           var pill = r.temp ? '<span class="pill p-warn">قيد الإضافة</span>'
             : (r.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>'
             : (r.verify ? '<span class="pill p-warn">' + esc(r.verify) + '</span>' : '<span class="pill p-off">—</span>'));
+          var meta = (r.group || r.gov)
+            ? '<span class="meta">' + esc(r.group || '—') + '<i>' + esc(r.gov || '—') + '</i></span>'
+            : '<span class="meta"></span>';
           return '<div class="item" data-code="' + esc(r.code) + '">' +
             '<div class="nm"><b>' + esc(r.name) + '</b><span class="mono">' + esc(r.temp ? 'لسه ما اتاخدش كود' : r.code) + '</span></div>' +
-            pill + '<span class="go">‹</span></div>';
+            meta + pill + '<span class="go">‹</span></div>';
         }).join('') : '<div class="empty">مفيش نتيجة</div>';
         if (out.length > shown.length) {
           $('#list').innerHTML += '<div class="muted" style="text-align:center;padding:8px">بيبان أول ' + shown.length + ' من ' + out.length + ' — اكتب في البحث</div>';

@@ -46,3 +46,13 @@ h3{font-family:var(--i-disp);font-size:14px;line-height:24px}
   .item{min-height:56px}
   .attrow{min-height:62px}
 }
+
+/* عمود الجروب والمحافظة: على الموبايل مخفي، وعلى سطح المكتب بياخد عرضه */
+.item .meta{display:none}
+.item .meta i{display:block;font-style:normal;font-size:12px;line-height:18px;color:var(--i-line2)}
+@media (min-width:1024px){
+  .item{gap:14px}
+  .item .meta{display:block;flex:0 0 210px;text-align:start;
+    font-size:13.5px;line-height:20px;color:var(--i-muted)}
+  .item .nm{flex:1 1 auto}
+}
