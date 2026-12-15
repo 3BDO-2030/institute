@@ -984,11 +984,17 @@
     return l.length ? l[l.length - 1] : null;
   }
 
-  function flushOutbox() {
+  function flushOutbox(force) {
     if (S.flushing || !S.token || isOff() || lockedNow()) return Promise.resolve();
     S.flushing = true;
     var chain = Promise.resolve();
-    myItems().filter(function (it) { return it.state === 'pending' && (!it.nextTry || it.nextTry <= Date.now()); }).forEach(function (it) {
+    /* المحاولة اليدوية بتعدّي التباعد: الموظف دوس «زامن دلوقتي» يبقى عايز يجرب
+       دلوقتي، مش يستنى المؤقت. المحاولة التلقائية بتحترم nextTry عشان ما تحرقش النت */
+    myItems().filter(function (it) {
+      if (it.state !== 'pending') return false;
+      if (force) { it.nextTry = 0; it.attempts = 0; return true; }
+      return !it.nextTry || it.nextTry <= Date.now();
+    }).forEach(function (it) {
       chain = chain.then(function () {
         if (it.state !== 'pending') return null;      /* اتبعت من مسار تاني في نفس اللحظة */
         return sealOk(it).then(function (ok) {
@@ -1722,7 +1728,7 @@
     if (bf) bf.onclick = function () {
       /* محاولة يدوية: بنجرّب الشبكة من جديد بدل ما الزرار يفضل ميت */
       S.netFail = false; S.syncErr = '';
-      syncAll().then(function () { return flushOutbox(); });
+      syncAll().then(function () { return flushOutbox(true); });
     };
     var be = $('#btnExp');
     if (be) be.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
