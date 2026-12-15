@@ -1,0 +1,45 @@
+/* ===== ملف الطالب على الموبايل: مفيش سكرول أفقي، والأزرار مش بتتقص ===== */
+@media (max-width:899px){
+  html,body{overflow-x:hidden}
+  .wrap{max-width:100%;padding:12px 12px 56px}
+  #fileBox,#fileBox *{max-width:100%;box-sizing:border-box}
+  .mono{overflow-wrap:anywhere}
+
+  /* كارت الاسم: الاسم والكود فوق، والأزرار تحت في صفين */
+  .namecard{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:12px}
+  .namecard .ava{position:absolute;top:12px;inset-inline-end:12px;width:40px;height:40px;
+    font-size:16px;margin:0}
+  .namecard > div:nth-child(2){grid-column:1 / -1;min-width:0;padding-inline-end:52px}
+  .namecard .nm{font-size:17px;line-height:26px;font-weight:700;overflow-wrap:anywhere}
+  .namecard .meta{font-size:12.5px;line-height:20px;color:#55616F;overflow-wrap:anywhere}
+  .namecard .meta .code{font-size:12.5px}
+  .namecard .btn-act{grid-column:span 1;min-height:44px;font-size:13px;
+    padding:10px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  /* جدول البيانات: صفوف مفتاح وقيمة بدل جدول بعرض الشاشة */
+  #fileBox table{display:block;width:100%;border:0}
+  #fileBox tbody{display:block}
+  #fileBox tr{display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+    padding:10px 0;border-top:1px solid #DFE5EC}
+  #fileBox tr:first-child{border-top:0}
+  #fileBox th{display:block;flex:0 0 auto;font-size:13px;line-height:22px;font-weight:500;
+    color:#55616F;padding:0;border:0;background:transparent;text-align:start;white-space:nowrap}
+  #fileBox td{display:block;flex:1 1 auto;min-width:0;font-size:14.5px;line-height:24px;
+    padding:0;border:0;text-align:end;overflow-wrap:anywhere}
+  #fileBox td .pill{font-size:12px}
+
+  /* المستندات */
+  #fileBox .docrow{gap:10px;padding:10px 12px;flex-wrap:nowrap}
+  #fileBox .docrow > span:first-child{flex:1 1 auto;min-width:0;font-size:14.5px;overflow-wrap:anywhere}
+  #fileBox .docrow > span:last-child{flex:0 0 auto;display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
+  #fileBox .docrow .mini{min-height:40px;font-size:12.5px;padding:8px 9px;white-space:nowrap}
+}
+
+/* Phone: every admin door visible, nothing to swipe sideways for.
+   The tab strip was a one-line scroller, which hid six of the ten doors. */
+@media (max-width: 899px){
+  .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;overflow:visible;white-space:normal}
+  .tabs button{min-height:44px;font-size:13px;line-height:1.25;padding:6px 8px;white-space:normal;text-align:center}
+  .bar{gap:6px 10px}
+  .bar .link{padding:6px 2px;font-size:13px}
+}
