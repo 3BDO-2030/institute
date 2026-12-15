@@ -235,6 +235,8 @@
       if (params.token) url += '&token=' + encodeURIComponent(params.token);
       if (params.args && params.args.length) url += '&args=' + encodeURIComponent(JSON.stringify(params.args));
       if (params.opId) url += '&opId=' + encodeURIComponent(params.opId);
+      if (params.ofn) url += '&ofn=' + encodeURIComponent(params.ofn);
+      if (params.uh) url += '&uh=' + encodeURIComponent(params.uh);
       var s = document.createElement('script');
       var done = false;
       var t = setTimeout(function () { S.netFail = true; finish(new Error('انتهت مدة الاتصال بالسيرفر')); }, timeoutMs || 12000);
@@ -253,15 +255,30 @@
     });
   }
 
+  function tokenFp(token) {
+    /* بصمة التوكن (SHA-256 أول 8 بايت) — البوابة بتقارنها عشان محدش يقرا
+       نتيجة عملية مش بتاعته. البصمة نفسها مش سر: مش بتفتح حاجة لوحدها. */
+    if (!token) return Promise.resolve('');
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(token))).then(function (h) {
+      var b = new Uint8Array(h), o = '';
+      for (var i = 0; i < 8; i++) o += ('0' + b[i].toString(16)).slice(-2);
+      return o;
+    }).catch(function () { return ''; });
+  }
+
   function postCall(fn, token, args, deadlineMs, opId) {
     opId = opId || uid();
-    var body = JSON.stringify({ fn: fn, token: token || '', args: args || [], opId: opId });
-    return fetch(API_BASE + '?p=api', {
-      method: 'POST',
-      mode: 'no-cors',
-      cache: 'no-store',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: body
+    var uh = '';
+    return tokenFp(token).then(function (fp) {
+      uh = fp;
+      var body = JSON.stringify({ fn: fn, token: token || '', args: args || [], opId: opId, uh: fp });
+      return fetch(API_BASE + '?p=api', {
+        method: 'POST',
+        mode: 'no-cors',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: body
+      });
     }).then(function () {
       var deadline = Date.now() + (deadlineMs || 15000);
       var wait = 600;
@@ -269,7 +286,7 @@
         if (Date.now() > deadline) throw new Error('السيرفر مش بيرد — العملية محفوظة وهنعيد المحاولة');
         return sleep(wait).then(function () {
           wait = Math.min(wait + 300, 2200);
-          return jsonp({ fn: 'opResult', opId: opId }, 8000).catch(function () { return null; });
+          return jsonp({ fn: 'opResult', opId: opId, ofn: fn, uh: uh }, 8000).catch(function () { return null; });
         }).then(function (r) {
           if (r && r.state === 'done') return r;
           return poll();
