@@ -226,8 +226,28 @@
   /* القراءة لسه على مسار الرابط: البوابة مش بتقبل قراءة على POST، ولما تقبلها
      بترجّع صفحة HTML مش JSON، فالتحويل لـPOST لوحده هيبطّأ كل قراءة للضعف
      من غير ما يشيل التوكن من الرابط. التغيير الصح على السيرفر — تحت. */
+  /* قراءة على POST: التوكن في جسم الطلب، والرد JSON في نفس النداء.
+     أول نداء بعد أي نشر ممكن يفشل (تحويل بارد من غير هيدرز CORS) — بنعيد
+     مرة واحدة بس قبل ما نعتبر البوابة واقفة. */
+  function postJson(fn, token, args, isRetry) {
+    var body = JSON.stringify({ fn: fn, token: token || '', args: args || [] });
+    return fetch(API_BASE + '?p=api', {
+      method: 'POST', mode: 'cors', cache: 'no-store',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: body
+    }).then(function (res) { return res.text(); }).then(function (t) {
+      var d = null;
+      try { d = JSON.parse(t); } catch (e) { d = null; }
+      if (!d || typeof d !== 'object') throw new Error('رد غير مفهوم من السيرفر');
+      return d;
+    }).catch(function (e) {
+      if (!isRetry) return sleep(700).then(function () { return postJson(fn, token, args, true); });
+      S.netFail = true;
+      throw e;
+    });
+  }
+
   function apiRead(fn, args) {
-    return jsonp({ fn: fn, token: S.session ? S.session.token : '', args: args || [] }).then(function (r) {
+    return postJson(fn, S.session ? S.session.token : '', args || []).then(function (r) {
       S.netFail = false;
       return unwrap(r);
     });
