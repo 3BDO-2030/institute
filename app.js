@@ -11,6 +11,9 @@
   var API_BASE = 'https://script.google.com/macros/s/AKfycbxa8OOA-Dz3U6feXwz5yqQuM6C-8TGjPtBpI0AokM-eNZDP2LzNWPXo-_1l2DrzxnLD/exec';
   var SESSION_MS = 6 * 60 * 60 * 1000;   /* نفس مدة جلسة السكريبت */
   var DB_NAME = 'mahad-offline';
+  var ENC_V = 1;   /* إصدار تشفير البيانات على الجهاز */
+  /* مفاتيح بتتخزن زي ما هي: بصمة كلمة السر، مؤشرات القفل، ومفتاح الجهاز */
+  var PLAIN_KEYS = { session: 1, verifier: 1, lastOwner: 1, unlockFails: 1, lockout: 1, encV: 1, dkey: 1 };
 
   /* ===== 2. أدوات صغيرة ===== */
   function $(s, r) { return (r || document).querySelector(s); }
@@ -119,6 +122,38 @@
       q.onerror = function () { rej(q.error); };
     });
   }
+  /* ===== 3b. تشفير البيانات على الجهاز =====
+     مفتاحين: مفتاح من كلمة السر (S.key) لملفات الطلبة والتوكن، ومفتاح الجهاز
+     (S.dkey) للطابور بس، عشان كلمة سر منسية ما تضيّعش تعديلات لسه ما اتزامنت.
+     المفتاح بيتحسب وقت الفتح ويفضل في الذاكرة بس — مش بيتخزن. */
+  function isEnc(v) { return !!(v && typeof v === 'object' && v.__e === 1 && v.iv && v.ct); }
+  function isQueueKey(k) { return /:outbox$/.test(String(k)); }
+  function needKey(k) {
+    if (PLAIN_KEYS[k]) return null;
+    return isQueueKey(k) ? S.dkey : S.key;
+  }
+  function aadFor(k) { return new TextEncoder().encode('mahad|' + ENC_V + '|' + String(k)); }
+  function encVal(k, v, key) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var pt = new TextEncoder().encode(JSON.stringify(v));
+    return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aadFor(k) }, key, pt).then(function (ct) {
+      return { __e: ENC_V, iv: b64(iv), ct: b64(ct) };
+    });
+  }
+  function decVal(k, rec, key) {
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv), additionalData: aadFor(k) }, key, unb64(rec.ct))
+      .then(function (pt) { return JSON.parse(new TextDecoder().decode(pt)); });
+  }
+  function deviceKey() {
+    if (S.dkey) return Promise.resolve(S.dkey);
+    return kvGet('dkey').then(function (r) {
+      if (r && r.v && r.v.type === 'secret') { S.dkey = r.v; return S.dkey; }
+      return crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']).then(function (k) {
+        S.dkey = k;
+        return kvPut('dkey', k).then(function () { return k; });
+      });
+    });
+  }
   function kvGet(k) {
     return db().then(function (d) {
       return new Promise(function (res, rej) {
@@ -126,15 +161,47 @@
         t.onsuccess = function () { res(t.result || null); };
         t.onerror = function () { rej(t.error); };
       });
+    }).then(function (row) {
+      if (!row) return null;
+      var key = needKey(k);
+      if (!key || !isEnc(row.v)) return row;                 /* نص عادي قديم أو مفتاح مش موجود */
+      return decVal(k, row.v, key).then(function (v) { return { k: k, v: v }; })
+        .catch(function () { S.encErr = true; return null; });
     });
   }
   function kvPut(k, v) {
-    return db().then(function (d) {
-      return new Promise(function (res, rej) {
-        var t = d.transaction('kv', 'readwrite').objectStore('kv').put({ k: k, v: v });
-        t.onsuccess = function () { res(true); };
-        t.onerror = function () { rej(t.error); };
+    var key = needKey(k);
+    if (!PLAIN_KEYS[k] && !key) return Promise.resolve(false);   /* مقفول: مفيش مفتاح في الذاكرة */
+    var prep = key ? encVal(k, v, key) : Promise.resolve(v);
+    return prep.then(function (rec) {
+      return db().then(function (d) {
+        return new Promise(function (res, rej) {
+          var t = d.transaction('kv', 'readwrite').objectStore('kv').put({ k: k, v: rec });
+          t.onsuccess = function () { res(true); };
+          t.onerror = function () { rej(t.error); };
+        });
       });
+    });
+  }
+  /* ترقية مرة واحدة: أي حاجة قديمة مكتوبة نص عادي بتتشفّر عند أول فتح بالمفتاح */
+  function migrateEnc() {
+    return kvGet('encV').then(function (r) {
+      if (r && r.v) return true;
+      return db().then(function (d) {
+        return new Promise(function (res) {
+          var t = d.transaction('kv', 'readonly').objectStore('kv').getAll();
+          t.onsuccess = function () { res(t.result || []); };
+          t.onerror = function () { res([]); };
+        });
+      }).then(function (rows) {
+        var chain = Promise.resolve();
+        rows.forEach(function (row) {
+          if (isEnc(row.v) || PLAIN_KEYS[row.k]) return;
+          if (String(row.k).indexOf('u:' + S.owner + ':') !== 0 && row.k !== 'tok') return;
+          chain = chain.then(function () { return kvPut(row.k, row.v); });
+        });
+        return chain;
+      }).then(function () { return kvPut('encV', 1); }).catch(function () { return false; });
     });
   }
   function kvDel(k) {
@@ -247,7 +314,7 @@
   }
 
   function apiRead(fn, args) {
-    return postJson(fn, S.session ? S.session.token : '', args || []).then(function (r) {
+    return postJson(fn, S.token || '', args || []).then(function (r) {
       S.netFail = false;
       return unwrap(r);
     });
@@ -256,7 +323,7 @@
   /* أوفلاين = مفيش نت من الجهاز، أو آخر محاولة اتصال فشلت */
   function isOff() { return !navigator.onLine || !!S.netFail; }
   function apiWrite(fn, args, token) {
-    return postCall(fn, token === undefined ? (S.session ? S.session.token : '') : token, args || []).then(unwrap);
+    return postCall(fn, token === undefined ? (S.token || '') : token, args || []).then(unwrap);
   }
 
   /* ===== 5. الحالة ===== */
@@ -265,7 +332,8 @@
     offline: !navigator.onLine, syncErr: '', busy: false, netFail: false,
     pending: null, view: null,
     owner: '', lastOwner: '', outbox: [], flushing: false, locked: false, hiddenAt: 0,
-    openedAt: Date.now(), copyCount: 0
+    openedAt: Date.now(), copyCount: 0,
+    key: null, dkey: null, token: '', legacyToken: '', lockout: null, encErr: false
   };
 
   /* ===== 6. الدخول ===== */
@@ -280,22 +348,29 @@
     return b;
   }
   var PBKDF2_ITER = 600000;          /* كان 150 ألف — أبطأ في التخمين على جهاز مسروق */
-  function derive(pass, saltB64, iter) {
+  /* 512 بت من نفس الاستخراج: أول 32 بايت هي بصمة كلمة السر بالحرف زي الأول
+     (PBKDF2 بيرجّع نفس البلوك الأول سواء طلبت 256 أو 512)، وآخر 32 بايت
+     هي مفتاح تشفير البيانات. استخراج واحد بس، مش اتنين. */
+  function derive2(pass, saltB64, iter) {
     var enc = new TextEncoder();
     return crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, ['deriveBits']).then(function (k) {
-      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(saltB64), iterations: iter || PBKDF2_ITER, hash: 'SHA-256' }, k, 256);
-    }).then(b64);
+      return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: unb64(saltB64), iterations: iter || PBKDF2_ITER, hash: 'SHA-256' }, k, 512);
+    }).then(function (bits) {
+      var b = new Uint8Array(bits);
+      return crypto.subtle.importKey('raw', b.slice(32, 64), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt'])
+        .then(function (key) { return { hash: b64(b.slice(0, 32)), key: key }; });
+    });
   }
   function makeVerifier(user, pass) {
     var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
-    return derive(pass, salt, PBKDF2_ITER).then(function (hash) {
-      return { user: user, salt: salt, hash: hash, iter: PBKDF2_ITER, at: Date.now() };
+    return derive2(pass, salt, PBKDF2_ITER).then(function (d) {
+      return { v: { user: user, salt: salt, hash: d.hash, iter: PBKDF2_ITER, at: Date.now() }, key: d.key };
     });
   }
   function checkVerifier(user, pass) {
     var v = S.verifier;
-    if (!v || v.user !== user) return Promise.resolve(false);
-    return derive(pass, v.salt, v.iter || 150000).then(function (h) { return h === v.hash; });
+    if (!v || v.user !== user) return Promise.resolve({ ok: false });
+    return derive2(pass, v.salt, v.iter || 150000).then(function (d) { return { ok: d.hash === v.hash, key: d.key }; });
   }
 
   /* ===== القفل: بعد 10 محاولات غلط بنمسح كل حاجة على الجهاز ===== */
@@ -310,7 +385,9 @@
   function nukeDevice(owner) {
     var me = owner || S.owner;
     return wipeUser(me, false).then(function () { return kvDel('session'); })
+      .then(function () { return kvDel('tok'); })
       .then(function () { return kvDel('verifier'); })
+      .then(function () { return kvDel('lockout'); })
       .then(function () { return kvDel('unlockFails'); })
       .then(function () {
         S.session = null; S.verifier = null; S.cohorts = []; S.outbox = []; S.lastSync = 0; S.locked = false;
@@ -320,44 +397,77 @@
   /* القفل بيشتغل لو الجلسة المحفوظة خلص وقتها، أو بعد دقايق في الخلفية، أو بالزرار */
   function shouldLock() {
     if (!S.session) return false;
-    if (!S.verifier) return false;                       /* مفيش كلمة سر محفوظة — الدخول نفسه مطلوب */
     if (S.session.exp && Date.now() > S.session.exp) return true;
     return !!S.locked;
+  }
+  /* مقفول = مفيش مفتاح في الذاكرة (فالبيانات مشفّرة ومش مقروءة)، أو قفل صريح.
+     ده اللي بيخلي القفل يعيش بعد إعادة تحميل الصفحة أو ما النظام يقتل التطبيق. */
+  function lockedNow() {
+    if (!S.session) return false;
+    if (!S.key) return true;
+    return shouldLock();
   }
 
   function lockNow(reason) {
     S.locked = true;
+    S.key = null; S.token = null;            /* المفتاح بيتشال من الذاكرة */
+    S.cohorts = []; S.outbox = []; S.copyCount = 0; S.session && (S.session.exp = S.session.exp);
     render();
     if (reason) toast(reason);
   }
 
   function unlock(pass) {
-    return checkVerifier(S.owner, pass).then(function (ok) {
-      if (!ok) {
-        return bumpUnlockFail().then(function (n) {
-          if (n >= LOCK_TRIES) {
-            return nukeDevice().then(function () {
-              toast('محاولات كتير غلط — اتمسحت البيانات من الجهاز', true);
-              go('#/login'); render();
-            });
-          }
-          throw new Error('كلمة السر غلط — فاضل ' + (LOCK_TRIES - n) + ' محاولة');
-        });
-      }
-      return clearUnlockFail().then(function () {
+    return checkVerifier(S.owner, pass).then(function (r) {
+      if (!r.ok) return failUnlock();
+      S.key = r.key;
+      return adoptToken().then(function () {
         S.locked = false;
+        S.lockout = null;
+        S.session = S.session || {};
         S.session.exp = Date.now() + SESSION_MS;   /* جلسة محلية جديدة */
-        return kvPut('session', S.session).then(function () { render(); });
+        return Promise.all([clearUnlockFail(), kvDel('lockout'), kvPut('session', S.session), deviceKey()])
+          .then(function () { return S.token ? kvPut('tok', S.token) : true; })   /* ترحيل توكن قديم مشفّر */
+          .then(function () { return loadOutbox(); })
+          .then(function () { return migrateEnc(); })
+          .then(function () { return reloadCache(); })
+          .then(function () {
+            render();
+            /* بعد الفتح: نفس اللي كان بيحصل عند التشغيل — تحديث ودفع الطابور */
+            if (navigator.onLine) return syncAll().then(function () { return flushOutbox(); });
+          });
       });
     });
   }
 
+  /* المحاولات الغلط: مفيش مسح صامت. بعد 10 محاولات بنقفل المحاولات نفسها،
+     وبنعرض تصدير الطابور الأول، والمسح بيبقى قرار المستخدم بإيده. */
+  function failUnlock() {
+    return bumpUnlockFail().then(function (n) {
+      if (n >= LOCK_TRIES) {
+        return deviceKey().then(function () { return loadOutbox(); })
+          .then(function () { return kvPut('lockout', { at: Date.now(), tries: n }); })
+          .then(function () { S.lockout = { at: Date.now(), tries: n }; render(); });
+      }
+      throw new Error('كلمة السر غلط — فاضل ' + (LOCK_TRIES - n) + ' محاولة');
+    });
+  }
+
+  /* التوكن بيتخزن مشفّر لوحده (tok)؛ سجل الجلسة نفسه مافيهوش توكن،
+     فمفتاحه الوحيد هو كلمة السر وقت الفتح. */
   function saveSession(r) {
+    S.token = r.token || '';
     S.session = {
-      token: r.token, owner: S.owner, user: S.owner, name: r.name || '', role: r.role || '',
+      owner: S.owner, user: S.owner, name: r.name || '', role: r.role || '',
       areas: r.areas || [], pa: !!r.pa, ro: !!r.ro, exp: Date.now() + SESSION_MS
     };
-    return kvPut('session', S.session).then(function () { return kvPut('lastOwner', S.owner); });
+    return kvPut('tok', S.token)
+      .then(function () { return kvPut('session', S.session); })
+      .then(function () { return kvPut('lastOwner', S.owner); });
+  }
+  function adoptToken() {
+    if (S.token) return Promise.resolve(S.token);
+    if (S.legacyToken) { S.token = S.legacyToken; S.legacyToken = ''; return Promise.resolve(S.token); }
+    return kvGet('tok').then(function (r) { S.token = (r && r.v) || ''; return S.token; });
   }
 
   /* تبديل الحساب: بنمسح بيانات الحساب القديم من الجهاز (ومابنمسحش طابور
@@ -377,10 +487,15 @@
       return apiWrite('login', [user, pass], '');
     }).then(function (r) {
       if (r && r.token) {
-        return makeVerifier(user, pass).then(function (v) {
-          S.verifier = v;
-          return kvPut('verifier', v);
-        }).then(function () { return saveSession(r); }).then(function () { return loadOutbox(); }).then(function () { return { token: true }; });
+        return makeVerifier(user, pass).then(function (m) {
+          S.verifier = m.v;
+          S.key = m.key;
+          return kvPut('verifier', m.v);
+        }).then(function () { return deviceKey(); })
+          .then(function () { return saveSession(r); })
+          .then(function () { return loadOutbox(); })
+          .then(function () { return migrateEnc(); })
+          .then(function () { return { token: true }; });
       }
       if (r && r.request) {
         S.pending = { id: r.request, email: r.email || '', state: r.state || 'pending', user: user };
@@ -391,10 +506,15 @@
   }
 
   function loginOffline(user, pass) {
-    return switchOwner(user).then(function () { return checkVerifier(user, pass); }).then(function (ok) {
-      if (!ok) throw new Error('كلمة السر غلط — أوفلاين بنتحقق من آخر دخول على الجهاز');
+    return switchOwner(user).then(function () { return checkVerifier(user, pass); }).then(function (r) {
+      if (!r.ok) throw new Error('كلمة السر غلط — أوفلاين بنتحقق من آخر دخول على الجهاز');
+      S.key = r.key;
       S.session = S.session || {};
-      return true;
+      return adoptToken().then(function () { return deviceKey(); })
+        .then(function () { return loadOutbox(); })
+        .then(function () { return migrateEnc(); })
+        .then(function () { return reloadCache(); })
+        .then(function () { return true; });
     });
   }
 
@@ -417,7 +537,7 @@
     var p = S.session ? apiWrite('logout', []).catch(function () { }) : Promise.resolve();
     return p.then(function () { return wipeUser(me, opts.mode === 'keep'); }).then(function () {
       return kvDel('session');
-    }).then(function () { return kvDel('verifier'); }).then(function () {
+    }).then(function () { return kvDel('tok'); }).then(function () { return kvDel('verifier'); }).then(function () {
       S.session = null; S.verifier = null; S.cohorts = []; S.lastSync = 0; S.outbox = [];
       S.lastOwner = me;
       go('#/login');
@@ -427,7 +547,7 @@
 
   /* ===== 7. المزامنة ===== */
   function syncAll() {
-    if (!S.session || !S.session.token) return Promise.resolve();
+    if (!S.token || lockedNow()) return Promise.resolve();
     S.busy = true; S.syncErr = '';
     render();
     return apiRead('getCohorts').then(function (cohorts) {
@@ -468,12 +588,21 @@
       S.verifier = r[1] ? r[1].v : null;
       S.lastOwner = r[2] ? (r[2].v || '') : '';
       S.owner = (S.session && S.session.owner) || S.lastOwner || '';
-      return Promise.all([kvGet(ck('cohorts')), kvGet(ck('lastSync')), kvGet(ck('outbox')), kvGet(ck('copyLog'))]).then(function (x) {
-        S.cohorts = x[0] ? (x[0].v.data || []) : [];
-        S.lastSync = x[1] ? (x[1].v.data || 0) : 0;
-        S.outbox = x[2] ? (x[2].v || []) : [];
-        S.copyCount = x[3] && x[3].v ? x[3].v.length : 0;
-      });
+      /* توكن قديم مكتوب نص عادي في سجل الجلسة: بيتشال ويستقر مشفّر عند أول فتح */
+      S.legacyToken = (S.session && S.session.token) || '';
+      if (S.session && S.session.token) { delete S.session.token; }
+      S.token = '';                        /* مفيش مفتاح قبل كلمة السر، فمفيش توكن */
+      return kvGet('lockout').then(function (lo) { S.lockout = lo ? lo.v : null; })
+        .then(function () { return kvGet('dkey'); })
+        .then(function (dk) { if (dk && dk.v && dk.v.type === 'secret') S.dkey = dk.v; })
+        .then(function () { return reloadCache(); });
+    });
+  }
+  function reloadCache() {
+    return Promise.all([kvGet(ck('cohorts')), kvGet(ck('lastSync')), kvGet(ck('copyLog'))]).then(function (x) {
+      S.cohorts = x[0] ? (x[0].v.data || []) : [];
+      S.lastSync = x[1] ? (x[1].v.data || 0) : 0;
+      S.copyCount = x[2] && x[2].v ? x[2].v.length : 0;
     });
   }
 
@@ -579,7 +708,7 @@
   }
 
   function flushOutbox() {
-    if (S.flushing || !S.session || isOff()) return Promise.resolve();
+    if (S.flushing || !S.token || isOff() || lockedNow()) return Promise.resolve();
     S.flushing = true;
     var chain = Promise.resolve();
     myItems().filter(function (it) { return it.state === 'pending'; }).forEach(function (it) {
@@ -677,9 +806,74 @@
     });
   }
 
+  /* ===== 7c-2. تصدير الطابور واسترجاعه =====
+     كل بند في الطابور بيتحوّل لنداء البوابة بنفس شكله بالحرف، فالملف اللي
+     بيتصدّر هو نفسه اللي البوابة تقبله، ونفسه اللي التطبيق يقدر يستورده تاني. */
+  function queueCalls() {
+    return myItems().filter(function (it) { return it.state !== 'done'; }).map(function (it) {
+      if (it.kind === 'update') return { fn: 'apiSyncUpdate', args: [it.cohort, it.code, it.base || '', it.data], label: it.label, at: it.at };
+      if (it.kind === 'create') return { fn: 'addStudent', args: [it.cohort, it.data], label: it.label, at: it.at };
+      if (it.kind === 'delete') return { fn: 'deleteStudent', args: [it.cohort, it.code], label: it.label, at: it.at };
+      if (it.kind === 'doc') return { fn: 'setDoc', args: [it.cohort, it.code, it.docCode, !!it.received], label: it.label, at: it.at };
+      if (it.kind === 'att') return { fn: 'saveAttendance', args: [it.cohort, it.session, it.records], label: it.label, at: it.at };
+      return null;
+    }).filter(Boolean);
+  }
+  function exportQueue() {
+    var ops = queueCalls();
+    if (!ops.length) { toast('مفيش تعديلات لسه ما اتزامنت', true); return false; }
+    var pack = {
+      v: 1, kind: 'mahad-outbox', at: new Date().toISOString(), owner: S.owner,
+      how: 'كل بند في ops نداء جاهز للبوابة: POST ' + API_BASE + '?p=api بالجسم {"fn":..,"token":..,"args":..}. ونفس الملف بيتستورد من التطبيق.',
+      ops: ops
+    };
+    var blob = new Blob([JSON.stringify(pack, null, 1)], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'mahad-outbox-' + String(S.owner || 'user').replace(/[^\w-]/g, '_') + '-' +
+      new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { try { URL.revokeObjectURL(a.href); } catch (e) {} }, 5000);
+    return true;
+  }
+  function importQueue(text) {
+    var pack = null;
+    try { pack = JSON.parse(text); } catch (e) { pack = null; }
+    if (!pack || pack.kind !== 'mahad-outbox' || !pack.ops || !pack.ops.length) {
+      toast('الملف مش ملف طابور صالح', true); return Promise.resolve(0);
+    }
+    var allowed = { apiSyncUpdate: 1, addStudent: 1, deleteStudent: 1, setDoc: 1, saveAttendance: 1 };
+    var n = 0;
+    pack.ops.forEach(function (op) {
+      if (!op || !allowed[op.fn] || !op.args || !op.args.length) return;
+      var it = { opId: uid(), owner: S.owner, at: Date.now(), state: 'pending', msg: '', label: op.label || op.fn, imported: true };
+      if (op.fn === 'apiSyncUpdate') { it.kind = 'update'; it.cohort = op.args[0]; it.code = op.args[1]; it.base = op.args[2] || ''; it.data = op.args[3] || {}; }
+      else if (op.fn === 'addStudent') { it.kind = 'create'; it.cohort = op.args[0]; it.code = tempCode(); it.data = op.args[1] || {}; }
+      else if (op.fn === 'deleteStudent') { it.kind = 'delete'; it.cohort = op.args[0]; it.code = op.args[1]; }
+      else if (op.fn === 'setDoc') { it.kind = 'doc'; it.cohort = op.args[0]; it.code = op.args[1]; it.docCode = op.args[2]; it.received = !!op.args[3]; }
+      else if (op.fn === 'saveAttendance') { it.kind = 'att'; it.cohort = op.args[0]; it.session = op.args[1]; it.records = op.args[2] || []; it.base = null; }
+      S.outbox.push(it); n++;
+    });
+    return saveOutbox()
+      .then(function () { if (!isOff() && S.token) return flushOutbox(); })
+      .then(function () { render(); return n; });
+  }
+  function pickQueueFile() {
+    var inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'application/json,.json';
+    inp.onchange = function () {
+      var f = inp.files && inp.files[0];
+      if (!f) return;
+      var rd = new FileReader();
+      rd.onload = function () { importQueue(String(rd.result || '')).then(function (n) { toast(n ? 'اتضاف ' + n + ' تعديل للطابور' : 'مفيش حاجة اتضافت', !n); }); };
+      rd.readAsText(f);
+    };
+    inp.click();
+  }
+
   /* ===== 7d. منع النسخ والتصوير ===== */
   function dataScreen() {
-    if (!S.session || S.locked) return false;
+    if (!S.session || lockedNow()) return false;
     var r = route();
     return r.name === 'home' || r.name === 'students' || r.name === 'student' || r.name === 'edit' || r.name === 'new';
   }
@@ -855,6 +1049,34 @@
 
   function viewLock(err) {
     hdr('مقفول');
+    var n = (S.outbox || []).filter(function (it) { return it.state !== 'done'; }).length;
+    function wipeModal() {
+      showModal('مسح بيانات الجهاز',
+        '<p>هيتشال كل حاجة محفوظة على الجهاز: قايمة الطلبة' +
+        (n ? '، و' + esc(n) + ' تعديل لسه ما اتزامن' : '') + '.</p>' +
+        (n ? '<p class="muted">التعديلات اللي ما اتزامنت مش هترجع بعد المسح. صدّرهم في ملف الأول لو محتاجهم.</p>' : ''),
+        [
+          { label: 'رجوع', run: function () {} },
+          { label: n ? 'صدّر التعديلات' : 'مسح', primary: !n, run: function () { if (n && exportQueue()) toast('اتنزل الملف — احتفظ بيه'); } },
+          { label: 'امسح دلوقتي', run: function () { nukeDevice().then(function () { S.lockout = null; go('#/login'); toast('اتمسحت البيانات من الجهاز'); }); } }
+        ]);
+    }
+    if (S.lockout) {
+      $('#app').innerHTML = '' +
+        '<div class="login"><div class="card">' +
+        '<h2>التطبيق مقفول</h2>' +
+        '<p class="muted" style="margin-bottom:12px">اتقفل بعد ' + esc(LOCK_TRIES) + ' محاولات كلمة سر غلط. مفيش حاجة اتمسحت لوحدها.</p>' +
+        (n
+          ? '<p class="err">عندك ' + esc(n) + ' تعديل لسه ما اتزامن. صدّرهم في ملف قبل أي مسح — تقدر تستورد الملف تاني من التطبيق، أو يتبعت للبوابة زي ما هو.</p>' +
+            '<button class="btn primary block" id="lke">صدّر التعديلات (' + esc(n) + ')</button>'
+          : '<p class="muted">مفيش تعديلات لسه ما اتزامنت على الجهاز ده.</p>') +
+        '<button class="btn ghost block" id="lkw">مسح بيانات الجهاز</button>' +
+        '</div></div>';
+      var lke = $('#lke');
+      if (lke) lke.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
+      $('#lkw').onclick = wipeModal;
+      return;
+    }
     $('#app').innerHTML = '' +
       '<div class="login"><div class="card">' +
       '<h2>التطبيق مقفول</h2>' +
@@ -872,7 +1094,7 @@
     };
     $('#lbk').onclick = go1;
     $('#lk').onkeydown = function (e) { if (e.key === 'Enter') go1(); };
-    $('#lko').onclick = function () { nukeDevice().then(function () { go('#/login'); toast('اتمسحت البيانات من الجهاز'); }); };
+    $('#lko').onclick = wipeModal;
   }
 
   function viewOtp(err) {
@@ -924,7 +1146,8 @@
         pend.map(function (it) {
           return '<div class="docrow"><span>' + esc(it.label || it.code) + '</span><span class="pill p-warn">مستني</span></div>';
         }).join('') +
-        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>';
+        '<button class="btn primary" id="btnFlush" style="margin-top:10px"' + (isOff() ? ' disabled' : '') + '>زامن دلوقتي</button>' +
+        '<button class="btn" id="btnExp" style="margin-top:10px">صدّر التعديلات (ملف)</button>';
     }
     if (conf.length) {
       out += '<h3 style="color:var(--bad)">تعارض — حد تاني عدّل نفس الطالب</h3>' +
@@ -978,6 +1201,7 @@
       '<div class="actions">' +
       '<button class="btn" id="btnLock">قفل</button>' +
       '<button class="btn" id="btnOut">خروج</button>' +
+      '<button class="btn" id="btnImp">استيراد تعديلات</button>' +
       '</div>' +
       (S.copyCount ? '<p class="foot" style="color:#8a6a1f">محاولات نسخ على الجهاز: ' + esc(S.copyCount) + '</p>' : '') +
       '<p class="foot">البيانات على الجهاز ده بس، والرقم القومي مقنّع</p>';
@@ -987,6 +1211,10 @@
     $('#btnSync').onclick = function () { syncAll().then(function () { return flushOutbox(); }); };
     var bf = $('#btnFlush');
     if (bf) bf.onclick = function () { flushOutbox(); };
+    var be = $('#btnExp');
+    if (be) be.onclick = function () { if (exportQueue()) toast('اتنزل الملف — احتفظ بيه'); };
+    var bi = $('#btnImp');
+    if (bi) bi.onclick = pickQueueFile;
     Array.prototype.forEach.call(document.querySelectorAll('[data-take]'), function (b) {
       b.onclick = function () {
         var id = b.getAttribute('data-take');
@@ -1004,7 +1232,7 @@
         saveOutbox().then(function () { render(); });
       };
     });
-    $('#btnLock').onclick = function () { S.locked = true; go('#/home'); render(); toast('اتقفل'); };
+    $('#btnLock').onclick = function () { lockNow('اتقفل'); };
     $('#btnOut').onclick = function () { logout({}); };
   }
 
@@ -1406,7 +1634,7 @@
   function render() {
     netBar();
     document.body.classList.toggle('nocopy', dataScreen());
-    if (S.session && shouldLock()) return viewLock();
+    if (S.session && lockedNow()) return viewLock();
     if (!S.session) {
       var r = route();
       if (r.name === 'otp' && S.pending) return viewOtp();
@@ -1425,12 +1653,12 @@
 
   /* ===== 9. التشغيل ===== */
   window.addEventListener('hashchange', function () { paintWatermark(); render(); });
-  window.addEventListener('online', function () { S.netFail = false; netBar(); if (S.session) syncAll().then(function () { return flushOutbox(); }); else render(); });
+  window.addEventListener('online', function () { S.netFail = false; netBar(); if (S.session && !lockedNow()) syncAll().then(function () { return flushOutbox(); }); else render(); });
   window.addEventListener('offline', function () { netBar(); render(); });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { S.hiddenAt = Date.now(); return; }
     var away = S.hiddenAt ? Date.now() - S.hiddenAt : 0;
-    if (S.session && S.verifier && away > 3 * 60 * 1000) { S.locked = true; render(); }
+    if (S.session && S.verifier && away > 3 * 60 * 1000) { lockNow(null); }
     S.hiddenAt = 0;
   });
 
