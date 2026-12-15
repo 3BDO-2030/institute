@@ -56,3 +56,8 @@ h3{font-family:var(--i-disp);font-size:14px;line-height:24px}
     font-size:13.5px;line-height:20px;color:var(--i-muted)}
   .item .nm{flex:1 1 auto}
 }
+
+/* ===== عناصر النماذج ما بترثش الخط تلقائياً =====
+   زر أو خانة بدون قاعدة صريحة بياخدوا خط النظام (Arial)، و Arial ماعندهوش حروف عربية،
+   فالكلمة بتترسم بشكل تاني — «روح» بتتقرا «رج». القاعدة دي بتخليهم يرثوا خط التطبيق. */
+button,input,select,textarea,optgroup,option{font-family:inherit}
