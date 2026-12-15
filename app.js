@@ -1162,7 +1162,7 @@
       if (it.kind === 'create') return { fn: 'addStudent', args: [it.cohort, it.data], label: it.label, at: it.at, opId: it.opId };
       if (it.kind === 'delete') return { fn: 'deleteStudent', args: [it.cohort, it.code], label: it.label, at: it.at, opId: it.opId };
       if (it.kind === 'doc') return { fn: 'setDoc', args: [it.cohort, it.code, it.docCode, !!it.received], label: it.label, at: it.at, opId: it.opId };
-      if (it.kind === 'att') return { fn: 'saveAttendance', args: [it.cohort, it.session, it.records], label: it.label, at: it.at, opId: it.opId };
+      if (it.kind === 'att') return { fn: 'saveAttendance', args: [it.cohort, it.session, it.records], base: it.base || null, label: it.label, at: it.at, opId: it.opId };
       return null;
     }).filter(Boolean);
   }
@@ -1202,7 +1202,12 @@
       else if (op.fn === 'addStudent') { it.kind = 'create'; it.cohort = op.args[0]; it.code = tempCode(); it.data = op.args[1] || {}; }
       else if (op.fn === 'deleteStudent') { it.kind = 'delete'; it.cohort = op.args[0]; it.code = op.args[1]; }
       else if (op.fn === 'setDoc') { it.kind = 'doc'; it.cohort = op.args[0]; it.code = op.args[1]; it.docCode = op.args[2]; it.received = !!op.args[3]; }
-      else if (op.fn === 'saveAttendance') { it.kind = 'att'; it.cohort = op.args[0]; it.session = op.args[1]; it.records = op.args[2] || []; it.base = null; }
+      else if (op.fn === 'saveAttendance') {
+        it.kind = 'att'; it.cohort = op.args[0]; it.session = op.args[1]; it.records = op.args[2] || [];
+        /* الأساس بيرجع مع الملف: من غيره البند المستورد بيكتب فوق حضور حد تاني
+           من غير ما يلاحظ التعارض */
+        it.base = (op.base && typeof op.base === 'object') ? op.base : null;
+      }
       S.outbox.push(it); n++;
     });
     return Promise.all(S.outbox.filter(function (it) { return it.imported; }).map(sealItem))
