@@ -313,19 +313,47 @@
   /* قراءة على POST: التوكن في جسم الطلب، والرد JSON في نفس النداء.
      أول نداء بعد أي نشر ممكن يفشل (تحويل بارد من غير هيدرز CORS) — بنعيد
      مرة واحدة بس قبل ما نعتبر البوابة واقفة. */
+  /* قراءة ليها سقف وقت. من غير السقف ده، نداء على شبكة بتعلّق (عمود واحد إشارة)
+     بيسيب الشاشة على «بيحدّث البيانات…» للأبد، ومفيش طريقة للخروج غير إعادة التحميل. */
+  var READ_TIMEOUT_MS = 12000;
+  function fetchWithTimeout(url, opts, ms) {
+    if (typeof AbortController !== 'function') {
+      return Promise.race([fetch(url, opts), sleep(ms).then(function () {
+        var e = new Error('انتهت مدة الاتصال بالسيرفر'); e.timeout = true; throw e;
+      })]);
+    }
+    var ctl = new AbortController();
+    var timer = setTimeout(function () { ctl.abort(); }, ms);
+    var o = {}; for (var k in opts) o[k] = opts[k];
+    o.signal = ctl.signal;
+    return fetch(url, o).then(function (r) { clearTimeout(timer); return r; }, function (e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') { var t = new Error('انتهت مدة الاتصال بالسيرفر'); t.timeout = true; throw t; }
+      throw e;
+    });
+  }
+  /* نوعين فشل مختلفين، وكل واحد ليه رد مختلف:
+     - الشبكة ساقطة أو بترفض: netFail = true، والتطبيق يبقى أوفلاين ويوري آخر بيانات.
+     - السيرفر رد برد مقطوع أو مش مفهوم: netFail ما يتغيّرش، والتطبيق يفضل أونلاين
+       ويوري رسالة خطأ، عشان رد وحش واحد ما يقفلش التطبيق على وضع الأوفلاين. */
   function postJson(fn, token, args, isRetry) {
     var body = JSON.stringify({ fn: fn, token: token || '', args: args || [] });
-    return fetch(API_BASE + '?p=api', {
+    return fetchWithTimeout(API_BASE + '?p=api', {
       method: 'POST', mode: 'cors', cache: 'no-store',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: body
-    }).then(function (res) { return res.text(); }).then(function (t) {
+    }, READ_TIMEOUT_MS).then(function (res) { return res.text(); }).then(function (t) {
       var d = null;
       try { d = JSON.parse(t); } catch (e) { d = null; }
-      if (!d || typeof d !== 'object') throw new Error('رد غير مفهوم من السيرفر');
+      if (!d || typeof d !== 'object') {
+        var bad = new Error('رد ناقص من السيرفر');
+        bad.bad = true;
+        throw bad;
+      }
       return d;
     }).catch(function (e) {
-      if (!isRetry) return sleep(700).then(function () { return postJson(fn, token, args, true); });
-      S.netFail = true;
+      /* مش بنعيد المحاولة على المهلة: الانتظار اتنين وعشرين ثانية أسوأ من رسالة بعد اتناشر */
+      if (!isRetry && !e.bad && !e.timeout) return sleep(700).then(function () { return postJson(fn, token, args, true); });
+      if (!e.bad) S.netFail = true;
       throw e;
     });
   }
@@ -568,7 +596,7 @@
   /* ===== 7. المزامنة ===== */
   function syncAll() {
     if (!S.token || lockedNow()) return Promise.resolve();
-    S.busy = true; S.syncErr = '';
+    S.busy = true; S.syncErr = ''; S.netFail = false;   /* محاولة جديدة = نجرّب الشبكة من جديد */
     render();
     return apiRead('getCohorts').then(function (cohorts) {
       S.cohorts = cohorts || [];
@@ -1069,6 +1097,10 @@
     } else if (S.busy) {
       el.hidden = false; el.className = 'net online';
       el.textContent = 'بيحدّث البيانات…';
+    } else if (S.syncErr) {
+      /* فشل والشبكة شغالة: نقول اللي حصل، وما نقولش أوفلاين */
+      el.hidden = false; el.className = 'net warn';
+      el.textContent = S.syncErr + ' — جرّب تحديث تاني';
     } else {
       el.hidden = true;
     }
@@ -1172,8 +1204,14 @@
     var go1 = function () {
       var p = $('#lk').value;
       if (!p) { toast('اكتب كلمة السر', true); return; }
-      $('#lbk').disabled = true;
-      unlock(p).catch(function (e) { $('#lbk').disabled = false; viewLock(e.message); });
+      /* الفتح بياخد وقت (استخراج المفتاح من كلمة السر) — الزرار لازم يبان شغال،
+         مش يبهت ويسكت. الشاشة نفسها ما بتتجمّدش، بس الصمت بيبان كأنه عطل. */
+      var b = $('#lbk');
+      b.disabled = true; b.textContent = 'بيفتح…'; b.setAttribute('aria-busy', 'true');
+      unlock(p).catch(function (e) {
+        b.disabled = false; b.textContent = 'فتح'; b.removeAttribute('aria-busy');
+        viewLock(e.message);
+      });
     };
     $('#lbk').onclick = go1;
     $('#lk').onkeydown = function (e) { if (e.key === 'Enter') go1(); };
@@ -1289,7 +1327,8 @@
       '</div>' +
       '<div class="syncbar">' +
       '<span>' + (isOff() ? 'بيانات محفوظة' : 'آخر تحديث') + ' · ' + esc(since(S.lastSync)) + '</span>' +
-      '<button class="linkbtn" id="btnSync"' + (isOff() || S.busy ? ' disabled' : '') + '>' + (S.busy ? 'بيحدّث…' : 'تحديث') + '</button>' +
+      '<button class="linkbtn" id="btnSync"' + (S.busy ? ' disabled' : '') + '>' +
+        (S.busy ? 'بيحدّث…' : (isOff() || S.syncErr ? 'حاول تاني' : 'تحديث')) + '</button>' +
       '</div>' +
       (S.syncErr && !isOff() ? '<div class="err">' + esc(S.syncErr) + '</div>' : '') +
       pendingCard() +
@@ -1306,7 +1345,11 @@
     Array.prototype.forEach.call(document.querySelectorAll('.cohort button'), function (b) {
       b.onclick = function () { go('#/students/' + b.getAttribute('data-k')); };
     });
-    $('#btnSync').onclick = function () { syncAll().then(function () { return flushOutbox(); }); };
+    $('#btnSync').onclick = function () {
+      S.netFail = false; S.syncErr = '';                 /* الزرار متاح دايمًا: محاولة يدوية */
+      render();
+      syncAll().then(function () { return flushOutbox(); });
+    };
     var bf = $('#btnFlush');
     if (bf) bf.onclick = function () { flushOutbox(); };
     var be = $('#btnExp');
