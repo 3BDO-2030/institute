@@ -4,9 +4,8 @@
 var V = 'mahad-v18';
 var SHELL = [
   './', './index.html', './app.js', './app.css',
-  './manifest.json', './font-ar.woff', './icon-192.png', './icon-512.png',
-  './design/identity.css', './design/tokens.css', './design/ui.css',
-  './design/fonts/amiri-arabic-700.woff2'
+  './manifest.json', './font-ar.woff2', './icon-192.png',
+  './design/identity.css'
 ];
 
 /* فتح التطبيق على شبكة بتعلّق: من غير سقف وقت، الهيكل المحفوظ بيستنى الشبكة

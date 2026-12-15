@@ -1,4 +1,4 @@
-@font-face{font-family:"NotoUI";src:url("font-ar.woff") format("woff");font-weight:400 700;font-display:swap;unicode-range:U+0600-06FF,U+0750-077F,U+FB50-FDFF,U+FE70-FEFF}
+@font-face{font-family:"NotoUI";src:url("font-ar.woff2") format("woff2");font-weight:400 700;font-display:swap}
 /* نظام المعهد — نسخة الأوفلاين. نفس لغة تصميم النظام الأصلي. */
 :root{
   --navy:#1a3359;--navy2:#22406b;--ink:#1f2937;--muted:#6b7280;--line:#e5e7eb;
