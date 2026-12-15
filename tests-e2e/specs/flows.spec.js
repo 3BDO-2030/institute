@@ -88,6 +88,34 @@ test.describe('the flows a staff member does', () => {
     await expect(page.locator('#app'), 'nothing left waiting to sync').not.toContainText('مستني المزامنة');
   });
 
+  /* The base a queued edit compares against must come from the same read the
+     flush compares with — the student file — not from the roster row. If those
+     two ever disagree by one field, every ordinary edit comes back as a
+     «تعارض» card and staff are told a colleague changed something nobody
+     touched. This test saves with no server change at all: it must go straight
+     to done, with no conflict card and no retry loop. */
+  test('editing a student with no server change never raises a false conflict', async ({ page, server, world }) => {
+    await signIn(page, server);
+    await openCohort(page, 'C1');
+    await openStudent(page, 'TEST-001');
+
+    await page.click('#btnEdit');
+    await page.fill('#fPhone', '01000000777');
+    await page.click('#fSave');
+
+    await page.click('#bk');
+    await page.click('#bk');
+    await expect(page.locator('#app'), 'no conflict card for an edit nobody else touched')
+      .not.toContainText('تعارض');
+    await expect(page.locator('#app'), 'the edit left the queue instead of waiting')
+      .not.toContainText('مستني المزامنة');
+
+    const onServer = world.roster.C1.students.filter(s => s.code === 'TEST-001')[0];
+    expect(onServer.phone, 'the edit reached the server').toBe('01000000777');
+    const updates = world.calls.filter(c => c.fn === 'apiSyncUpdate');
+    expect(updates.length, 'exactly one update, not a retry loop').toBe(1);
+  });
+
   test('saves an attendance register for one session', async ({ page, server, world }) => {
     await signIn(page, server);
     await openCohort(page, 'C1');
