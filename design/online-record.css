@@ -34,3 +34,12 @@
   #fileBox .docrow > span:last-child{flex:0 0 auto;display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
   #fileBox .docrow .mini{min-height:40px;font-size:12.5px;padding:8px 9px;white-space:nowrap}
 }
+
+/* Phone: every admin door visible, nothing to swipe sideways for.
+   The tab strip was a one-line scroller, which hid six of the ten doors. */
+@media (max-width: 899px){
+  .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;overflow:visible;white-space:normal}
+  .tabs button{min-height:44px;font-size:13px;line-height:1.25;padding:6px 8px;white-space:normal;text-align:center}
+  .bar{gap:6px 10px}
+  .bar .link{padding:6px 2px;font-size:13px}
+}
