@@ -515,6 +515,34 @@
     });
   }
 
+  /* ===== 7c. عمليات تانية في الطابور: إضافة، حذف، مستند ===== */
+  function tempCode() { return 'NEW-' + uid().slice(-5).toUpperCase(); }
+  function isTemp(code) { return String(code || '').indexOf('NEW-') === 0; }
+
+  function queueOp(kind, obj) {
+    var it = Object.assign({ opId: uid(), owner: S.owner, kind: kind, at: Date.now(), state: 'pending', msg: '' }, obj);
+    S.outbox.push(it);
+    return saveOutbox().then(function () {
+      if (!isOff() && S.session) return flushOutbox();
+    });
+  }
+
+  function opsFor(cohort, code) {
+    return myItems().filter(function (it) { return it.cohort === cohort && it.code === code && it.state !== 'done'; });
+  }
+  function pendingCreates(cohort) {
+    return myItems().filter(function (it) { return it.kind === 'create' && it.cohort === cohort && it.state !== 'done'; });
+  }
+  function pendingDeletes(cohort) {
+    return myItems().filter(function (it) { return it.kind === 'delete' && it.cohort === cohort && it.state !== 'done'; });
+  }
+  function pendingDoc(cohort, code, docCode) {
+    var l = myItems().filter(function (it) {
+      return it.kind === 'doc' && it.cohort === cohort && it.code === code && it.docCode === docCode && it.state !== 'done';
+    });
+    return l.length ? l[l.length - 1] : null;
+  }
+
   function flushOutbox() {
     if (S.flushing || !S.session || isOff()) return Promise.resolve();
     S.flushing = true;
@@ -532,7 +560,39 @@
       .catch(function () { S.flushing = false; });
   }
 
+  function flushSimple(it, call) {
+    return call().then(function (r) {
+      if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
+      it.state = 'done';
+    }).catch(netErr(it));
+  }
+
+  function netErr(it) {
+    return function (e) {
+      var m = String((e && e.message) || '');
+      if (/انتهت الجلسة/.test(m)) { it.msg = m; return; }
+      if (/مفيش اتصال|انتهت مدة الاتصال|Failed to fetch|NetworkError/.test(m)) { it.msg = m; return; }
+      it.state = 'blocked'; it.msg = m || 'مرفوض من السيرفر';
+    };
+  }
+
+  /* إضافة طالب: الكود بييجي من السيرفر، والعمليات اللي بعده بتاخده */
+  function flushCreate(it) {
+    return apiWrite('addStudent', [it.cohort, it.data]).then(function (r) {
+      if (r && r.ok === false) { it.state = 'blocked'; it.msg = (r.errors || [r.error || 'مرفوض']).join(' · '); return; }
+      var code = r && (r.code || r.studentCode || (r.student && r.student.code));
+      if (!code) { it.state = 'blocked'; it.msg = 'السيرفر ما رجّعش كود للطالب — الطالب لسه في الطابور'; return; }
+      var old = it.code;
+      S.outbox.forEach(function (x) { if (x.code === old) x.code = code; });
+      it.code = code;
+      it.state = 'done';
+    }).catch(netErr(it));
+  }
+
   function flushOne(it) {
+    if (it.kind === 'create') return flushCreate(it);
+    if (it.kind === 'delete') return flushSimple(it, function () { return apiWrite('deleteStudent', [it.cohort, it.code]); });
+    if (it.kind === 'doc') return flushSimple(it, function () { return apiWrite('setDoc', [it.cohort, it.code, it.docCode, !!it.received]); });
     if (it.kind !== 'update') return Promise.resolve();
     return apiRead('getStudentFile', [it.cohort, it.code]).then(function (f) {
       if (!f || !f.student) { it.state = 'blocked'; it.msg = 'الطالب مش موجود على السيرفر'; return; }
@@ -827,21 +887,30 @@
         '<span class="chip">مكتمل: ' + esc(data.verified != null ? data.verified : '—') + '</span>' +
         (isOff() ? '<span class="chip">محفوظ</span>' : '') + '</div>' +
         '<input class="search" id="q" placeholder="ابحث بالاسم أو الكود أو الرقم القومي" autocomplete="off">' +
+        '<button class="btn primary block" id="btnAdd" style="margin-bottom:10px">＋ إضافة طالب</button>' +
         '<div class="list" id="list"></div>';
       $('#app').innerHTML = html;
       $('#bk').onclick = function () { go('#/home'); };
+      $('#btnAdd').onclick = function () { go('#/new/' + cohortKey); };
       function paint(filter) {
         var f = normAr(filter);
+        var dels = pendingDeletes(cohortKey).map(function (x) { return x.code; });
+        var adds = pendingCreates(cohortKey).map(function (x) {
+          return { code: x.code, name: (x.data && x.data.name) || 'طالب جديد', nid: (x.data && x.data.nid) || '',
+                   phone: (x.data && x.data.phone) || '', temp: true, verify: '' };
+        });
+        rows = rows.filter(function (r) { return dels.indexOf(r.code) < 0; }).concat(adds);
         var out = rows.filter(function (r) {
           if (!f) return true;
           return normAr(r.name + ' ' + r.code + ' ' + r.nid + ' ' + r.phone).indexOf(f) >= 0;
         });
         var shown = out.slice(0, 400);
         $('#list').innerHTML = shown.length ? shown.map(function (r) {
-          var pill = r.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>'
-            : (r.verify ? '<span class="pill p-warn">' + esc(r.verify) + '</span>' : '<span class="pill p-off">—</span>');
+          var pill = r.temp ? '<span class="pill p-warn">قيد الإضافة</span>'
+            : (r.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>'
+            : (r.verify ? '<span class="pill p-warn">' + esc(r.verify) + '</span>' : '<span class="pill p-off">—</span>'));
           return '<div class="item" data-code="' + esc(r.code) + '">' +
-            '<div class="nm"><b>' + esc(r.name) + '</b><span class="mono">' + esc(r.code) + '</span></div>' +
+            '<div class="nm"><b>' + esc(r.name) + '</b><span class="mono">' + esc(r.temp ? 'لسه ما اتاخدش كود' : r.code) + '</span></div>' +
             pill + '<span class="go">‹</span></div>';
         }).join('') : '<div class="empty">مفيش نتيجة</div>';
         if (out.length > shown.length) {
@@ -859,9 +928,23 @@
   function viewStudent(cohortKey, code) {
     hdr('ملف الطالب');
     $('#app').innerHTML = '<div class="card"><div class="skel"></div><div class="skel"></div></div>';
+    var tempIt = isTemp(code) ? pendingCreates(cohortKey).filter(function (x) { return x.code === code; })[0] : null;
+    if (tempIt) {
+      var d0 = tempIt.data || {};
+      renderStudent(cohortKey, code, {
+        name: d0.name, nid: d0.nid || '', phone: d0.phone || '', gov: d0.gov || '',
+        group: d0.group || '', type: d0.type || '', notes: d0.notes || '', code: code, verify: ''
+      }, null, null, tempIt);
+      return;
+    }
     Promise.all([getStudents(cohortKey), getDocs(cohortKey), loadFile(cohortKey, code)]).then(function (r) {
       var list = r[0], docs = r[1], file = r[2];
       var st = (file && file.student) || ((list && list.rows || []).filter(function (x) { return x.code === code; })[0]);
+      renderStudent(cohortKey, code, st, docs, file, null);
+    });
+  }
+
+  function renderStudent(cohortKey, code, st, docs, file, tempIt) {
       if (!st) {
         $('#app').innerHTML = '<button class="back" id="bk">‹ رجوع</button><div class="card"><div class="empty">الطالب مش موجود في البيانات المحفوظة.</div></div>';
         $('#bk').onclick = function () { go('#/students/' + cohortKey); };
@@ -869,7 +952,7 @@
       }
       /* تعديل محفوظ على الجهاز ولسه ما اتبعتش: نعرض قيمته ونقول إنها مستنية */
       var pend = myItems().filter(function (it) {
-        return it.cohort === cohortKey && it.code === code && it.state === 'pending';
+        return it.kind === 'update' && it.cohort === cohortKey && it.code === code && it.state === 'pending';
       })[0];
       if (pend) {
         st = Object.assign({}, st, {
@@ -880,15 +963,23 @@
       var docRows = '';
       if (file && file.docs && file.docs.length) {
         docRows = file.docs.map(function (d) {
-          var ok = d.status === 'مستلم';
-          return '<div class="docrow"><span>' + esc(d.name) + '</span>' +
-            (ok ? '<span class="pill p-ok">مستلم</span>' : '<span class="pill p-bad">' + esc(d.status || 'ناقص') + '</span>') + '</div>';
+          var p = pendingDoc(cohortKey, code, d.code);
+          var ok = p ? !!p.received : d.status === 'مستلم';
+          return '<button class="docrow" data-doc="' + esc(d.code) + '" data-ok="' + (ok ? '1' : '0') + '">' +
+            '<span>' + esc(d.name) + (p ? ' <i class="tagpend">هيتبعت</i>' : '') + '</span>' +
+            (ok ? '<span class="pill p-ok">مستلم</span>' : '<span class="pill p-bad">ناقص</span>') + '</button>';
         }).join('');
       } else if (docs && docs.perDoc) {
         var miss = (docs.missing || []).filter(function (m) { return m.code === code; })[0];
         var missNames = miss ? miss.missing : [];
         docRows = docs.perDoc.map(function (d) {
-          var isMiss = missNames.indexOf(d.name) >= 0;
+          var p = d.code ? pendingDoc(cohortKey, code, d.code) : null;
+          var isMiss = p ? !p.received : (missNames.indexOf(d.name) >= 0);
+          if (d.code) {
+            return '<button class="docrow" data-doc="' + esc(d.code) + '" data-ok="' + (isMiss ? '0' : '1') + '">' +
+              '<span>' + esc(d.name) + (p ? ' <i class="tagpend">هيتبعت</i>' : '') + '</span>' +
+              (isMiss ? '<span class="pill p-bad">ناقص</span>' : '<span class="pill p-ok">مستلم</span>') + '</button>';
+          }
           return '<div class="docrow"><span>' + esc(d.name) + '</span>' +
             (isMiss ? '<span class="pill p-bad">ناقص</span>' : '<span class="pill p-ok">مستلم</span>') + '</div>';
         }).join('') + '<div class="muted" style="margin-top:8px">حالة المستندات من آخر تحديث للمستندات' +
@@ -904,11 +995,15 @@
       }
       $('#app').innerHTML = '' +
         '<button class="back" id="bk">‹ رجوع</button>' +
-        '<div class="bar" style="margin-bottom:10px"><button class="btn primary" id="btnEdit">تعديل البيانات</button></div>' +
+        '<div class="bar" style="margin-bottom:10px"><button class="btn primary" id="btnEdit">تعديل البيانات</button>' +
+        (tempIt ? '' : '<button class="btn" id="btnDel">حذف</button>') + '</div>' +
         '<div class="card">' +
         '<h2 style="font-size:15px;margin-bottom:8px">' + esc(st.name) + '</h2>' +
+        (tempIt ? '<div class="pendstrip">طالب جديد محفوظ على الجهاز — هيتبعت ويتاخد كود لما النت يرجع</div>' : '') +
         (pend ? '<div class="pendstrip">تعديل محفوظ على الجهاز — هيتبعت لما النت يرجع</div>' : '') +
-        '<div class="bar"><span class="chip mono">' + esc(st.code) + '</span>' +
+        '<div class="bar">' + (isTemp(code)
+          ? '<span class="chip">لسه ما اتاخدش كود</span>'
+          : '<span class="chip mono">' + esc(st.code) + '</span>') +
         (st.verify === 'مكتمل' ? '<span class="pill p-ok">مكتمل</span>' : (st.verify ? '<span class="pill p-warn">' + esc(st.verify) + '</span>' : '')) +
         (isOff() ? '<span class="chip">أوفلاين</span>' : '') + '</div>' +
         '<div class="kv">' +
@@ -926,12 +1021,81 @@
         (payRows ? '<div class="card"><h3>المدفوعات</h3>' + payRows + '</div>' : '') +
         '<p class="foot">البيانات من آخر تحديث: ' + esc(fmt(S.lastSync)) + '</p>';
       $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+      Array.prototype.forEach.call(document.querySelectorAll('.docrow[data-doc]'), function (b) {
+        b.onclick = function () {
+          var docCode = b.getAttribute('data-doc');
+          var nowOk = b.getAttribute('data-ok') === '1';
+          queueOp('doc', { cohort: cohortKey, code: code, docCode: docCode, received: !nowOk,
+                           label: (st.name || '') + ' — ' + (nowOk ? 'إلغاء مستند' : 'تسليم مستند') }).then(function () {
+            toast('اتحفظ — ' + (isOff() ? 'هيتبعت لما النت يرجع' : 'بيتبعت للسيرفر'));
+            render();
+          });
+        };
+      });
       $('#btnEdit').onclick = function () { go('#/edit/' + cohortKey + '/' + encodeURIComponent(code)); };
-    });
+      if (tempIt) {
+        $('#btnEdit').onclick = function () { go('#/edit/' + cohortKey + '/' + encodeURIComponent(code)); };
+      }
+      var bd = $('#btnDel');
+      if (bd) bd.onclick = function () {
+        showModal('حذف الطالب', '<p>هيتشال من القايمة على الجهاز، والحذف هيتبعت للسيرفر لما النت يرجع.</p><p class="muted">' + esc(st.name) + '</p>', [
+          { label: 'رجوع', run: function () {} },
+          { label: 'حذف', primary: true, run: function () {
+              queueOp('delete', { cohort: cohortKey, code: code, label: (st.name || '') + ' — ' + code }).then(function () {
+                toast('اتحفظ الحذف — ' + (isOff() ? 'هيتبعت لما النت يرجع' : 'بيتبعت للسيرفر'));
+                go('#/students/' + cohortKey);
+              });
+            } }
+        ]);
+      };
+  }
+
+  function viewNew(cohortKey) {
+    hdr('إضافة طالب');
+    var c = S.cohorts.filter(function (x) { return x.key === cohortKey; })[0] || {};
+    $('#app').innerHTML = '' +
+      '<button class="back" id="bk">‹ رجوع</button>' +
+      '<div class="card">' +
+      '<h2>طالب جديد</h2>' +
+      '<p class="muted" style="margin-bottom:12px">' + esc(c.label || '') + ' — الكود بيتاخد من السيرفر وقت الإرسال، مش من هنا.</p>' +
+      '<label class="fld">الاسم<input id="nName"></label>' +
+      '<label class="fld">الرقم القومي<input id="nNid" inputmode="numeric" maxlength="14"></label>' +
+      '<label class="fld">تليفون ولي الأمر<input id="nPhone" inputmode="tel"></label>' +
+      '<label class="fld">المحافظة<input id="nGov"></label>' +
+      '<label class="fld">الجروب<input id="nGroup"></label>' +
+      '<label class="fld">نوع الطالب<input id="nType" value="عادي"></label>' +
+      '<label class="fld">ملاحظات<input id="nNotes"></label>' +
+      '<button class="btn primary block" id="nSave">حفظ الطالب</button>' +
+      '<div class="note">' + (isOff() ? 'مفيش نت — الطالب هيتحفظ على الجهاز، ويتاخد كوده من السيرفر لما النت يرجع.' : 'الطالب هيتبعت للسيرفر فورًا، والكود هييجي منه.') + '</div>' +
+      '</div>';
+    $('#bk').onclick = function () { go('#/students/' + cohortKey); };
+    $('#nSave').onclick = function () {
+      var d = {
+        name: $('#nName').value.trim(), nid: $('#nNid').value.replace(/\D/g, ''),
+        phone: $('#nPhone').value.trim(), gov: $('#nGov').value.trim(),
+        group: $('#nGroup').value.trim(), type: $('#nType').value.trim(), notes: $('#nNotes').value.trim()
+      };
+      if (!d.name) { toast('الاسم مطلوب', true); return; }
+      if (d.nid && d.nid.length !== 14) { toast('الرقم القومي 14 رقم', true); return; }
+      var tc = tempCode();
+      queueOp('create', { cohort: cohortKey, code: tc, data: d, label: d.name + ' — طالب جديد' }).then(function () {
+        toast('اتحفظ — ' + (isOff() ? 'هيتبعت لما النت يرجع' : 'بيتبعت للسيرفر'));
+        go('#/student/' + cohortKey + '/' + encodeURIComponent(tc));
+      });
+    };
   }
 
   function viewEdit(cohortKey, code) {
     hdr('تعديل بيانات الطالب');
+    var tempIt = isTemp(code) ? pendingCreates(cohortKey).filter(function (x) { return x.code === code; })[0] : null;
+    if (tempIt) {
+      var d0 = tempIt.data || {};
+      editForm(cohortKey, code, {
+        name: d0.name || '', phone: d0.phone || '', gov: d0.gov || '',
+        group: d0.group || '', type: d0.type || '', notes: d0.notes || ''
+      }, '');
+      return;
+    }
     getStudents(cohortKey).then(function (data) {
       var row = ((data && data.rows) || []).filter(function (x) { return x.code === code; })[0];
       if (!row) {
@@ -939,7 +1103,11 @@
         $('#bk').onclick = function () { go('#/students/' + cohortKey); };
         return;
       }
-      var base = fingerprint(row);
+      editForm(cohortKey, code, row, fingerprint(row));
+    });
+  }
+
+  function editForm(cohortKey, code, row, base) {
       $('#app').innerHTML = '' +
         '<button class="back" id="bk">‹ رجوع</button>' +
         '<div class="card">' +
@@ -968,7 +1136,6 @@
           go('#/student/' + cohortKey + '/' + encodeURIComponent(code));
         });
       };
-    });
   }
 
   function render() {
@@ -983,6 +1150,7 @@
     if (t.name === 'students' && t.a) return viewStudents(t.a);
     if (t.name === 'student' && t.a && t.b) return viewStudent(t.a, t.b);
     if (t.name === 'edit' && t.a && t.b) return viewEdit(t.a, t.b);
+    if (t.name === 'new' && t.a) return viewNew(t.a);
     return viewHome();
   }
 

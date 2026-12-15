@@ -183,3 +183,9 @@ input,select{min-height:46px}
 
 /* شريط التعديل المنتظر على ملف الطالب */
 .pendstrip{background:#fff6e0;border:1px solid #f0d79a;color:#7a5a12;border-radius:10px;padding:9px 11px;font-size:12px;margin:2px 0 10px}
+
+/* أزرار المستندات وشريط "هيتبعت" */
+button.docrow{width:100%;text-align:right;background:none;border:0;border-bottom:1px solid var(--line);font:inherit;color:inherit;cursor:pointer;min-height:46px}
+button.docrow:last-child{border-bottom:0}
+button.docrow:active{background:#eef3fa}
+.tagpend{font-style:normal;font-size:10px;color:#8a6a1f;background:#fff6e0;border-radius:6px;padding:1px 6px;margin-inline-start:4px}
