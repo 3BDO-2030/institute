@@ -189,3 +189,10 @@ button.docrow{width:100%;text-align:right;background:none;border:0;border-bottom
 button.docrow:last-child{border-bottom:0}
 button.docrow:active{background:#eef3fa}
 .tagpend{font-style:normal;font-size:10px;color:#8a6a1f;background:#fff6e0;border-radius:6px;padding:1px 6px;margin-inline-start:4px}
+
+/* منع النسخ والتصوير */
+#wm{position:fixed;inset:0;pointer-events:none;z-index:70;background-repeat:repeat;background-size:440px 240px;opacity:.9}
+body.nocopy{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+body.nocopy input,body.nocopy textarea{-webkit-user-select:text;user-select:text}
+#app.blurred{filter:blur(9px)}
+@media print{ #app,#wm,#net,.hdr,.toast,.modal{display:none!important} body::after{content:"الطباعة ممنوعة";font-size:18px;color:#000} }

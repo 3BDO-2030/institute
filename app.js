@@ -264,7 +264,8 @@
     session: null, verifier: null, cohorts: [], lastSync: 0,
     offline: !navigator.onLine, syncErr: '', busy: false, netFail: false,
     pending: null, view: null,
-    owner: '', lastOwner: '', outbox: [], flushing: false, locked: false, hiddenAt: 0
+    owner: '', lastOwner: '', outbox: [], flushing: false, locked: false, hiddenAt: 0,
+    openedAt: Date.now(), copyCount: 0
   };
 
   /* ===== 6. الدخول ===== */
@@ -467,10 +468,11 @@
       S.verifier = r[1] ? r[1].v : null;
       S.lastOwner = r[2] ? (r[2].v || '') : '';
       S.owner = (S.session && S.session.owner) || S.lastOwner || '';
-      return Promise.all([kvGet(ck('cohorts')), kvGet(ck('lastSync')), kvGet(ck('outbox'))]).then(function (x) {
+      return Promise.all([kvGet(ck('cohorts')), kvGet(ck('lastSync')), kvGet(ck('outbox')), kvGet(ck('copyLog'))]).then(function (x) {
         S.cohorts = x[0] ? (x[0].v.data || []) : [];
         S.lastSync = x[1] ? (x[1].v.data || 0) : 0;
         S.outbox = x[2] ? (x[2].v || []) : [];
+        S.copyCount = x[3] && x[3].v ? x[3].v.length : 0;
       });
     });
   }
@@ -616,6 +618,84 @@
       it.state = 'blocked';
       it.msg = m || 'مرفوض من السيرفر';
     });
+  }
+
+  /* ===== 7d. منع النسخ والتصوير ===== */
+  function dataScreen() {
+    if (!S.session || S.locked) return false;
+    var r = route();
+    return r.name === 'home' || r.name === 'students' || r.name === 'student' || r.name === 'edit' || r.name === 'new';
+  }
+
+  function wmText() {
+    var who = (S.session && (S.session.name || S.session.owner)) || '';
+    return who + ' · ' + fmt(S.openedAt);
+  }
+
+  function paintWatermark() {
+    var el = document.getElementById('wm');
+    if (!el) return;
+    if (!dataScreen()) { el.hidden = true; return; }
+    el.hidden = false;
+    var txt = wmText();
+    if (el.getAttribute('data-t') === txt) return;
+    el.setAttribute('data-t', txt);
+    var c = document.createElement('canvas');
+    c.width = 440; c.height = 240;
+    var g = c.getContext('2d');
+    g.font = '600 15px "NotoUI", system-ui, sans-serif';
+    g.fillStyle = 'rgba(26,51,89,.11)';
+    g.translate(220, 120);
+    g.rotate(-18 * Math.PI / 180);
+    g.textAlign = 'center';
+    g.fillText(txt, 0, 0);
+    el.style.backgroundImage = 'url(' + c.toDataURL() + ')';
+  }
+
+  function logCopy(kind) {
+    S.copyCount = (S.copyCount || 0) + 1;
+    kvGet(ck('copyLog')).then(function (r) {
+      var a = (r && r.v) || [];
+      a.push({ at: Date.now(), kind: kind, screen: route().name });
+      if (a.length > 50) a = a.slice(a.length - 50);
+      return kvPut(ck('copyLog'), a);
+    }).catch(function () {});
+  }
+
+  function wireNoCopy() {
+    document.addEventListener('contextmenu', function (e) {
+      if (!dataScreen()) return;
+      e.preventDefault(); logCopy('context');
+    });
+    document.addEventListener('copy', function (e) {
+      if (!dataScreen()) return;
+      e.preventDefault(); logCopy('copy'); toast('النسخ ممنوع على بيانات الطلبة', true);
+    });
+    document.addEventListener('cut', function (e) {
+      if (!dataScreen()) return;
+      e.preventDefault(); logCopy('cut');
+    });
+    document.addEventListener('selectstart', function (e) {
+      if (!dataScreen()) return;
+      var t = e.target && e.target.tagName;
+      if (t === 'INPUT' || t === 'TEXTAREA') return;
+      e.preventDefault();
+    });
+    window.addEventListener('blur', function () {
+      var a = document.getElementById('app');
+      if (a && S.session) a.classList.add('blurred');
+    });
+    window.addEventListener('focus', function () {
+      var a = document.getElementById('app');
+      if (a) a.classList.remove('blurred');
+    });
+    document.addEventListener('visibilitychange', function () {
+      var a = document.getElementById('app');
+      if (!a) return;
+      if (document.hidden && S.session) a.classList.add('blurred');
+      else a.classList.remove('blurred');
+    });
+    window.addEventListener('beforeprint', function () { logCopy('print'); });
   }
 
   /* ===== 8. الشاشات ===== */
@@ -842,6 +922,7 @@
       '<button class="btn" id="btnLock">قفل</button>' +
       '<button class="btn" id="btnOut">خروج</button>' +
       '</div>' +
+      (S.copyCount ? '<p class="foot" style="color:#8a6a1f">محاولات نسخ على الجهاز: ' + esc(S.copyCount) + '</p>' : '') +
       '<p class="foot">البيانات على الجهاز ده بس، والرقم القومي مقنّع</p>';
     Array.prototype.forEach.call(document.querySelectorAll('.cohort button'), function (b) {
       b.onclick = function () { go('#/students/' + b.getAttribute('data-k')); };
@@ -1140,6 +1221,7 @@
 
   function render() {
     netBar();
+    document.body.classList.toggle('nocopy', dataScreen());
     if (S.session && shouldLock()) return viewLock();
     if (!S.session) {
       var r = route();
@@ -1155,7 +1237,7 @@
   }
 
   /* ===== 9. التشغيل ===== */
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', function () { paintWatermark(); render(); });
   window.addEventListener('online', function () { S.netFail = false; netBar(); if (S.session) syncAll().then(function () { return flushOutbox(); }); else render(); });
   window.addEventListener('offline', function () { netBar(); render(); });
   document.addEventListener('visibilitychange', function () {
@@ -1165,9 +1247,11 @@
     S.hiddenAt = 0;
   });
 
+  wireNoCopy();
   loadLocal().then(function () {
     if (!location.hash) location.hash = S.session ? '#/home' : '#/login';
     render();
+    paintWatermark();
     if (S.session && navigator.onLine) syncAll().then(function () { return flushOutbox(); });
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').then(function (reg) {
