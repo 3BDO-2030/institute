@@ -709,7 +709,18 @@
 
   /* ===== 7b. طابور التعديلات (كتابة أوفلاين) ===== */
   function loadOutbox() {
-    return kvGet(ck('outbox')).then(function (r) { S.outbox = r ? (r.v || []) : []; return S.outbox; });
+    return kvGet(ck('outbox')).then(function (r) {
+      var v = r ? r.v : null;
+      /* سجل الطابور لازم يكون لستة بنود بشكل سليم. أي حاجة تانية (تلف، كتابة
+         من نسخة قديمة) بتتعامل كطابور مش مقروء، ما تكسرش التطبيق ولا تقفل الشاشة */
+      var list = Array.isArray(v) ? v.filter(function (it) {
+        return it && typeof it === 'object' && typeof it.kind === 'string' &&
+          typeof it.opId === 'string' && it.opId && typeof it.owner === 'string';
+      }) : [];
+      S.queueErr = (v != null && (!Array.isArray(v) || list.length !== v.length));
+      S.outbox = list;
+      return S.outbox;
+    });
   }
   function saveOutbox() { return kvPut(ck('outbox'), S.outbox); }
 
@@ -762,6 +773,11 @@
     S.outbox.push(it);
     return sealItem(it).then(saveOutbox).then(function () {
       if (!isOff() && S.token && !lockedNow()) return flushOutbox();
+    }).catch(function (e) {
+      /* مساحة الجهاز مليانة: التعديل ما اتحفظش، فما ينفعش نقول «اتحفظ» */
+      S.outbox = S.outbox.filter(function (x) { return x !== it; });
+      toast('التعديل ما اتحفظش على الجهاز — المساحة مليانة. فضّي مساحة وجرب تاني', true);
+      throw e;
     });
   }
 
@@ -774,6 +790,10 @@
     S.outbox.push(it);
     return sealItem(it).then(saveOutbox).then(function () {
       if (!isOff() && S.token && !lockedNow()) return flushOutbox();
+    }).catch(function (e) {
+      S.outbox = S.outbox.filter(function (x) { return x !== it; });
+      toast('التعديل ما اتحفظش على الجهاز — المساحة مليانة. فضّي مساحة وجرب تاني', true);
+      throw e;
     });
   }
 
@@ -1327,10 +1347,13 @@
         (S.busy ? 'بيحدّث…' : (isOff() || S.syncErr ? 'حاول تاني' : 'تحديث')) + '</button>' +
       '</div>' +
       (S.syncErr && !isOff() ? '<div class="err">' + esc(S.syncErr) + '</div>' : '') +
+      (S.queueErr ? '<div class="err">فيه تعديلات في الطابور مش مقروءة — ممكن تكون تلفت. الباقي شغال.</div>' : '') +
       pendingCard() +
       (S.cohorts.length
         ? '<div class="cohort">' + cards + '</div>'
-        : '<div class="card"><div class="empty">مفيش فرق محفوظة على الجهاز.<br>اتصل بالنت واعمل تحديث.</div></div>') +
+        : '<div class="card"><div class="empty">' + (S.encErr
+            ? 'البيانات المحفوظة على الجهاز مش مقروءة — شكلها تلفت.<br>محتاج نت عشان تتحدث من السيرفر من جديد.'
+            : 'مفيش فرق محفوظة على الجهاز.<br>اتصل بالنت واعمل تحديث.') + '</div></div>') +
       '<div class="actions">' +
       '<button class="btn" id="btnLock">قفل</button>' +
       '<button class="btn" id="btnOut">خروج</button>' +
@@ -1784,7 +1807,7 @@
         queueEdit(cohortKey, code, base, d, label).then(function () {
           toast('اتحفظ — ' + (isOff() ? 'هيتزامن لما النت يرجع' : 'بيتبعت للسيرفر'));
           go('#/student/' + cohortKey + '/' + encodeURIComponent(code));
-        });
+        }, function () { /* الرسالة اتقالت جوه queueEdit، والفورم بيفضل مكانه */ });
       };
   }
 
