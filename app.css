@@ -173,3 +173,10 @@ h2{font-size:13.5px}
 input,select{min-height:46px}
 .fld input{min-height:48px}
 .pill{padding:3px 10px;font-size:11px}
+
+/* قائمة مسطّحة: صفوف بخط فاصل بدل كروت، أكتر صفوف في الشاشة */
+.list{background:#fff;border:1px solid var(--line);border-radius:14px;overflow:hidden;gap:0}
+.item{box-shadow:none;border:0;border-radius:0;border-top:1px solid var(--line);padding:8px 13px;min-height:50px}
+.item:first-child{border-top:0}
+.item:active{background:#eef3fa;border-color:var(--line)}
+.item .nm b{font-size:13px;line-height:1.45}
